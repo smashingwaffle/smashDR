@@ -21,6 +21,7 @@ checking / phase 2 / out of span / busy / no plan.
 import numpy as np
 
 from smashdr.decoders.p25_live import P25Live
+from smashdr.decoders.p25p2 import P25P2Live
 
 MAX_VOICES = 3              # extra channelizers cost CPU: keep it small
 EDGE_MARGIN_HZ = 15_000     # a voice channel must sit this far inside the span
@@ -36,8 +37,10 @@ class P25Trunk:
         self.factory = vocoder_factory or (lambda: None)
         self.cc = P25Live(rate, offset_hz, self.factory())
         self.voices = {}                    # freq -> {"rx": P25Live, "tg": int, "t": cc time}
+        self.p2 = {}                        # freq -> {"rx": P25P2Live, "t": cc time}: Phase 2 metadata
         self.owner = None                   # freq whose audio is played
         self.enc_tgs = set()                # talkgroups seen encrypted
+        self.p2_clear = set()               # Phase 2 talkgroups seen in the clear (no audio yet)
         self.clear_tgs = set()
 
     # ------------------------------------------------------------------
@@ -57,6 +60,7 @@ class P25Trunk:
 
     def _drop_all(self):
         self.voices = {}
+        self.p2 = {}
         self.owner = None
 
     def _cc_freq(self):
@@ -73,6 +77,15 @@ class P25Trunk:
         if is_cc:
             self._follow()
             out_pcm = np.zeros(0, dtype=np.int16)      # a control channel has no voice
+            for f, v in list(self.p2.items()):
+                _pcm, evs = v["rx"].process(iq)
+                for ev in evs:
+                    ev = dict(ev, freq=f, trunk=True)
+                    if ev.get("encrypted") is True:
+                        self.enc_tgs.add(ev["tgid"])
+                    elif ev.get("encrypted") is False:
+                        self.p2_clear.add(ev["tgid"])
+                    # (not passed to the UI as calls: no audio yet; the grant line shows the state)
             for f, v in list(self.voices.items()):
                 pcm, evs = v["rx"].process(iq)
                 for ev in evs:
@@ -91,8 +104,22 @@ class P25Trunk:
         return [g for g in self.cc.grants.values() if now - g["t"] <= GRANT_HOLD_S]
 
     def _follow(self):
+        sysinfo = self.cc.system
         for g in self._active_grants():
             f = g.get("freq")
+            if (f is not None and g.get("slot") is not None and self._in_span(f)
+                    and sysinfo.get("wacn") is not None and sysinfo.get("sysid") is not None
+                    and self.cc._cc_nac is not None and f not in self.p2
+                    and len(self.p2) < MAX_VOICES and g["tgid"] not in self.enc_tgs
+                    and not g.get("encrypted")):
+                try:
+                    rx = P25P2Live(self.rate, f - self.center, sysinfo["wacn"], sysinfo["sysid"],
+                                   self.cc._cc_nac)
+                    self.p2[f] = {"rx": rx, "t": g["t"]}
+                except ValueError:
+                    pass
+            if f in self.p2:
+                self.p2[f]["t"] = max(self.p2[f]["t"], g["t"])
             if (f is None or g.get("slot") is not None or not self._in_span(f)
                     or abs(f - self._cc_freq()) < 1000 or g.get("encrypted")
                     or g["tgid"] in self.enc_tgs):
@@ -142,6 +169,10 @@ class P25Trunk:
 
     def _reap(self):
         now = self.cc.t_now
+        for f, v in list(self.p2.items()):
+            busy = any(c is not None for c in v["rx"].calls)
+            if not busy and now - v["t"] > IDLE_DROP_S:
+                del self.p2[f]
         for f, v in list(self.voices.items()):
             idle = v["rx"].call is None
             enc = v["tg"] in self.enc_tgs
@@ -157,7 +188,10 @@ class P25Trunk:
             if f is None:
                 g["state"] = "no plan"
             elif g.get("slot") is not None:
-                g["state"] = "phase 2"
+                g["state"] = ("phase 2 · encrypted" if g.get("encrypted") or g["tgid"] in self.enc_tgs
+                              else "phase 2 · clear (no audio yet)" if g["tgid"] in self.p2_clear
+                              else "phase 2 · checking" if f in self.p2 and self._in_span(f)
+                              else "phase 2")
             elif g.get("encrypted") or g["tgid"] in self.enc_tgs:
                 g["state"] = "encrypted"
             elif not self._in_span(f):

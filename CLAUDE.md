@@ -27,7 +27,7 @@
 7. DMR (4FSK, TDMA bursts, AMBE+2)  <- done offline + live mode (446.82 CC1 TG 91 decoded, voice ok)
 7b. Fusion / YSF DN  <- done offline + live mode (449.34 AA6RJ/R, VE6DBD; voice ok)
 7c. D-STAR  <- done offline + live mode (446.56 KI6MGN C, KJ6ACO; 1299 frames ~0 errors)
-8. P25 Phase 2
+8. P25 Phase 2  <- metadata done (verified 773.76875 BEE00-69F: TG/src/ALGID per slot); voice not yet
 UX comes after the decode chain works.
 
 ## Code layout
@@ -76,6 +76,17 @@ Imports are absolute (`from smashdr.core.dsp import ...`).
   gets its own P25Live on the same IQ ("option B", no retuning). First clear call owns
   the audio; TGs seen encrypted aren't followed again. cc event grants carry 'state'.
   UI: cc_lbl under p25_lbl. 0.22x realtime CPU on the 857 recording (sandbox).
+- `decoders/p25p2.py` P25P2Live: Phase 2 voice channel metadata. H-DQPSK 6000 sym/s (phase steps
+  +45/+135/-135/-45 = dibits 00/01/11/10), 180-dibit timeslots (20 ISCH + burst), S-ISCH
+  0x575D57F7FF in slots 2,3,6,7,10,11, slot->channel WHICH table, DUID = extended Hamming (8,4)
+  at burst dibits 10/47/132/169 (burst = frame dibits 10..179), scrambler 44-bit Galois LFSR taps
+  40,35,29,24,10,0 seeded WACN|SysID|NAC after pre-mix (offsets 0,4,9,15,20,34), mask index
+  slot*180 + burst index; superframe alignment by CRC votes. FACCH 156 / SACCH 180 bits, CRC-12
+  (no RS yet). MAC: PTT (algid b10, keyid b11-12, src b13-15, tg b16-17), END_PTT, IDLE, ACTIVE /
+  HANGTIME msg 0x01 (svc opts 0x40 = encrypted, tg, src). P25Trunk runs one per Phase 2 grant in
+  span (system from the CC) -> grant state 'phase 2 · encrypted' / 'clear (no audio yet)'.
+  No voice (AMBE+2 half-rate 4V/2V) yet: needs a clear Phase 2 recording to verify.
+  Test: `python -m tests.test_p25p2`. Facts cross-checked against OP25 (GPL; no code copied).
 - `decoders/p25_fec.py` Hamming(10,6), Golay(24,12)/(18,6), RS over GF(64) (0x43,
   FCR 1) encode + decode. Matches the air: 0 corrections on clean frames.
 - `decoders/p25_live.py` P25Live: streaming chain + call state -> 48 kHz audio + events

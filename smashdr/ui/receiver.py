@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.11.2"
+VERSION = "0.12.0"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -1833,11 +1833,17 @@ class MainWindow(QtWidgets.QMainWindow):
 
     GRANT_STYLE = {"playing": ("#43a047", "▶ playing"), "clear": ("#43a047", "clear"),
                    "encrypted": ("#e53935", "encrypted"), "checking": ("#9e9e9e", "checking…"),
-                   "phase 2": ("#9e9e9e", "Phase 2, not yet"), "out of span": ("#9e9e9e", "outside the span"),
+                   "phase 2": ("#9e9e9e", "Phase 2 (outside the span)"),
+                   "phase 2 · checking": ("#8e7cc3", "Phase 2, checking…"),
+                   "phase 2 · encrypted": ("#e53935", "Phase 2, encrypted"),
+                   "phase 2 · clear (no audio yet)": ("#8e7cc3", "Phase 2, clear (audio not yet)"),
+                   "out of span": ("#9e9e9e", "outside the span"),
                    "busy": ("#9e9e9e", "not followed (max 3)"), "no plan": ("#9e9e9e", "waiting for the band plan")}
 
     GRANT_COLOURS = {"playing": "#43a047", "clear": "#66bb6a", "encrypted": "#e53935",
-                     "checking": "#bdbdbd", "phase 2": "#8e7cc3", "busy": "#9e9e9e"}
+                     "checking": "#bdbdbd", "phase 2": "#8e7cc3", "busy": "#9e9e9e",
+                     "phase 2 · checking": "#8e7cc3", "phase 2 · encrypted": "#e53935",
+                     "phase 2 · clear (no audio yet)": "#8e7cc3"}
 
     def _grant_markers(self, grants):
         """Coloured flags on the spectrum for each voice frequency being followed."""
@@ -1851,7 +1857,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 continue
             seen.add(f)
             col = self.GRANT_COLOURS.get(state, "#bdbdbd")
-            word = {"playing": "▶ ", "encrypted": "🔒 ", "phase 2": "P2 "}.get(state, "")
+            word = {"playing": "▶ ", "encrypted": "🔒 ", "phase 2": "P2 ", "phase 2 · checking": "P2 ",
+                    "phase 2 · encrypted": "🔒 P2 ", "phase 2 · clear (no audio yet)": "P2 "}.get(state, "")
             # label rides on the line, placed relative to the view so it never scrolls off the top;
             # alternate heights so neighbouring grants don't overlap
             line = pg.InfiniteLine(pos=f / 1e6, angle=90, movable=False,
