@@ -20,6 +20,7 @@ GitHub release "libairspy for Windows" has them (built by .github/workflows/buil
 
 import ctypes
 import os
+import collections
 import threading
 import time
 
@@ -181,7 +182,9 @@ class Airspy:
         self._rs = None
         self._lock = threading.Lock()
         self._acc, self._acc_n = [], 0
-        self.dropped, self._drop_t = 0, 0.0
+        self.dropped = 0
+        self._raw = collections.deque()
+        self._n_in = 0
         self.block = 262_144
         self.lib.airspy_set_sample_type(self.dev, SAMPLE_FLOAT32_IQ)
         self.sample_rate = 2.4e6
@@ -251,46 +254,62 @@ class Airspy:
 
     # --- streaming ---
     def _on_transfer(self, tp):
+        """libairspy's thread: copy and return at once (slow callbacks make it drop USB data).
+        Resampling runs in read_iq_async's thread."""
         t = tp.contents
         n = t.sample_count
+        if t.dropped_samples:
+            self.dropped += int(t.dropped_samples)
         if n <= 0 or not t.samples:
             return 0
-        if t.dropped_samples:                 # libairspy threw USB data away: we were too slow
-            self.dropped += int(t.dropped_samples)
-            now = time.time()
-            if now - self._drop_t > 5:
-                self._drop_t = now
-                print(f"[!] Airspy dropped {self.dropped:,} samples so far (CPU busy?)")
         x = np.ctypeslib.as_array(ctypes.cast(t.samples, ctypes.POINTER(ctypes.c_float)), (2 * n,))
-        iq = x.view(np.complex64).copy()
-        with self._lock:
-            y = self._rs.process(iq)
-            if len(y):
-                self._acc.append(y)
-                self._acc_n += len(y)
-            if self._acc_n >= self.block:
-                blk = np.concatenate(self._acc)
-                self._acc, self._acc_n = [], 0
-            else:
-                blk = None
-        if blk is not None and self._user_cb is not None:
-            try:
-                self._user_cb(blk)
-            except Exception:                 # never let Python errors unwind into C
-                pass
+        self._raw.append(x.view(np.complex64).copy())
+        self._raw_ev.set()
         return 0
+
+    def _drain(self):
+        while self._raw:
+            iq = self._raw.popleft()
+            self._n_in += len(iq)
+            with self._lock:
+                y = self._rs.process(iq)
+                if len(y):
+                    self._acc.append(y)
+                    self._acc_n += len(y)
+                if self._acc_n >= self.block:
+                    blk = np.concatenate(self._acc)
+                    self._acc, self._acc_n = [], 0
+                else:
+                    blk = None
+            if blk is not None and self._user_cb is not None:
+                self._user_cb(blk)
 
     def read_iq_async(self, callback):
         """Start streaming; returns when cancelled (same shape as pyrtlsdr's read_bytes_async)."""
         self._user_cb = callback
+        self._raw = collections.deque()
+        self._raw_ev = threading.Event()
         self._cb_ref = _CB(self._on_transfer)
         r = self.lib.airspy_start_rx(self.dev, self._cb_ref, None)
         if r != 0:
             raise AirspyError(f"airspy_start_rx failed ({r})")
         self._stop = threading.Event()
-        while not self._stop.wait(0.2):
-            if not self.lib.airspy_is_streaming(self.dev):
-                raise AirspyError("Airspy stopped streaming (unplugged?)")
+        t0, self._n_in, last_drop, last_chk = time.time(), 0, 0, time.time()
+        while not self._stop.is_set():
+            self._raw_ev.wait(0.2)
+            self._raw_ev.clear()
+            self._drain()
+            now = time.time()
+            if now - last_chk > 1.0:
+                last_chk = now
+                if not self.lib.airspy_is_streaming(self.dev):
+                    raise AirspyError("Airspy stopped streaming (unplugged?)")
+            if now - t0 >= 10:                 # health line every 10 s
+                rate = self._n_in / (now - t0)
+                note = "" if self.dropped == last_drop else f", DROPPED {self.dropped - last_drop:,}"
+                print(f"[airspy] {rate / 1e6:.3f} MS/s from the radio (expect "
+                      f"{self._native / 1e6:.3f}){note}")
+                t0, self._n_in, last_drop = now, 0, self.dropped
 
     def cancel_read_async(self):
         try:
