@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.13.1"
+VERSION = "0.13.2"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -154,8 +154,9 @@ def list_devices() -> list:
         return []
     try:
         import ctypes
-        from rtlsdr import librtlsdr as _l
-        lib = _l.librtlsdr
+        import importlib
+        mod = importlib.import_module("rtlsdr.librtlsdr")   # the module, not the CDLL that
+        lib = mod.librtlsdr                                  # rtlsdr/__init__ re-exports as librtlsdr
         count = lib.rtlsdr_get_device_count()
         fn = lib.rtlsdr_get_device_name
         fn.restype = ctypes.c_char_p
@@ -175,7 +176,8 @@ def list_devices() -> list:
                 pass
             out.append(f"#{i}: {name}")
         return out
-    except Exception:
+    except Exception as e:
+        print("[!] Could not list RTL-SDRs:", e)
         return []
 
 
@@ -183,9 +185,16 @@ def list_airspys() -> list:
     """[(label, serial)] for attached Airspys (empty without libairspy)."""
     try:
         from smashdr.core import airspy
-        return [(f"Airspy {s:016X}", s) for s in airspy.list_serials()]
-    except Exception:
-        return []
+        serials = airspy.list_serials()
+    except Exception as e:
+        print("[!] Could not list Airspys:", e)
+        serials = []
+    if _OPEN_AIRSPY and _OPEN_AIRSPY not in serials:    # an open Airspy isn't listed by libairspy
+        serials = [_OPEN_AIRSPY] + serials
+    return [(f"Airspy {s:016X}", s) for s in serials]
+
+
+_OPEN_AIRSPY = None     # serial of the Airspy this app has open (0 if unknown)
 
 
 # --------------------------------------------------------------------------
@@ -2615,8 +2624,12 @@ def resolve_options(args) -> dict:
 def open_sdr(opts):
     if opts.get("sdr") == "airspy":
         from smashdr.core import airspy
+        global _OPEN_AIRSPY
         try:
-            sdr = airspy.Airspy(serial=opts.get("airspy_serial") or None)
+            want = opts.get("airspy_serial") or None
+            before = airspy.list_serials()
+            sdr = airspy.Airspy(serial=want)
+            _OPEN_AIRSPY = want or (before[0] if before else None)
         except Exception as e:
             print("\n[!] Could not open the Airspy:", e)
             print("    - Is SDR# (or another app) holding it?  - Is airspy.dll + libusb-1.0.dll next to")
