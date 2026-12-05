@@ -29,13 +29,13 @@ jobs:
     steps:
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             git
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-libusb
-            mingw-w64-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-libusb
+            mingw-w64-ucrt-x86_64-pkgconf
 
       - name: Fetch airspyone_host at the pinned tag
         run: |
@@ -53,10 +53,10 @@ jobs:
         run: |
           mkdir out
           cp src/libairspy/src/airspy.dll out/airspy.dll
-          cp /mingw64/bin/libusb-1.0.dll out/
-          cp /mingw64/bin/libwinpthread-1.dll out/ || true
+          cp /ucrt64/bin/libusb-1.0.dll out/
+          cp /ucrt64/bin/libwinpthread-1.dll out/ || true
           sed -n '1,30p' src/libairspy/src/airspy.c > out/libairspy-LICENSE.txt   # BSD notice in the source
-          echo "airspyone_host $AIRSPY_TAG, MinGW-w64 x64, built by smashDR CI" > out/airspy-SOURCE.txt
+          echo "airspyone_host $AIRSPY_TAG, MinGW-w64 UCRT x64, built by smashDR CI" > out/airspy-SOURCE.txt
           echo "Source: https://github.com/airspy/airspyone_host/tree/$AIRSPY_TAG" >> out/airspy-SOURCE.txt
           ldd out/airspy.dll || true
           sha256sum out/* > out/SHA256SUMS.txt
