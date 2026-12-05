@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.13.3"
+VERSION = "0.13.4"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -2545,7 +2545,8 @@ class MainWindow(QtWidgets.QMainWindow):
             freq_mhz=round(self.target_hz / 1e6, 6),
             mode=self.mode,
             step_hz=self.step_hz,
-            gain=self._gain_text(),
+            **({"airspy_gain": self._gain_text(), "gain": self.opts.get("_rtl_gain", "auto")}
+               if getattr(self.sdr, "kind", "") == "airspy" else {"gain": self._gain_text()}),
             **({"airspy_rate_msps": self.rate_box.currentData() / 1e6}
                if getattr(self.sdr, "kind", "") == "airspy"
                else {"rate_msps": self.rate_box.currentData() / 1e6}),
@@ -2644,6 +2645,10 @@ def open_sdr(opts):
             opts["sdr"] = "rtlsdr"
             return open_sdr(opts)
         opts["_opened_device"] = "airspy"
+        # own gain setting: the RTL's dB value (e.g. 49.6) would clamp to linearity 21 = max gain,
+        # which overloads the Airspy (one big noise hump). Linearity 10 is a sane start.
+        opts["_rtl_gain"] = opts.get("gain", "auto")
+        opts["gain"] = opts.get("airspy_gain", 10)
         sdr.sample_rate = 9.6e6 if float(opts.get("airspy_rate_msps", 2.4)) > 5 else 2.4e6
         sdr.center_freq = float(opts["freq_mhz"]) * 1e6 + min(300e3, sdr.sample_rate * 0.1)
         sdr.gain = "auto" if opts["gain"] == "auto" else float(opts["gain"])

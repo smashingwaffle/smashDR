@@ -21,6 +21,7 @@ GitHub release "libairspy for Windows" has them (built by .github/workflows/buil
 import ctypes
 import os
 import threading
+import time
 
 import numpy as np
 
@@ -180,6 +181,7 @@ class Airspy:
         self._rs = None
         self._lock = threading.Lock()
         self._acc, self._acc_n = [], 0
+        self.dropped, self._drop_t = 0, 0.0
         self.block = 262_144
         self.lib.airspy_set_sample_type(self.dev, SAMPLE_FLOAT32_IQ)
         self.sample_rate = 2.4e6
@@ -253,6 +255,12 @@ class Airspy:
         n = t.sample_count
         if n <= 0 or not t.samples:
             return 0
+        if t.dropped_samples:                 # libairspy threw USB data away: we were too slow
+            self.dropped += int(t.dropped_samples)
+            now = time.time()
+            if now - self._drop_t > 5:
+                self._drop_t = now
+                print(f"[!] Airspy dropped {self.dropped:,} samples so far (CPU busy?)")
         x = np.ctypeslib.as_array(ctypes.cast(t.samples, ctypes.POINTER(ctypes.c_float)), (2 * n,))
         iq = x.view(np.complex64).copy()
         with self._lock:
