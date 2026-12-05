@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.13.0"
+VERSION = "0.13.1"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -160,7 +160,21 @@ def list_devices() -> list:
         fn = lib.rtlsdr_get_device_name
         fn.restype = ctypes.c_char_p
         fn.argtypes = [ctypes.c_uint32]
-        return [f"#{i}: {fn(i).decode(errors='replace')}" for i in range(count)]
+        out = []
+        for i in range(count):
+            name = fn(i).decode(errors="replace")
+            try:                                      # "RTL-SDR Blog V4 · SN 00000001"
+                us = lib.rtlsdr_get_device_usb_strings
+                us.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+                m, pr, sn = (ctypes.create_string_buffer(256) for _ in range(3))
+                if us(i, m, pr, sn) == 0:
+                    prod = pr.value.decode(errors="replace").strip() or name
+                    ser = sn.value.decode(errors="replace").strip()
+                    name = prod + (f" · SN {ser}" if ser else "")
+            except Exception:
+                pass
+            out.append(f"#{i}: {name}")
+        return out
     except Exception:
         return []
 
@@ -1262,20 +1276,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # --- Radio ---
         self.dev_box = QtWidgets.QComboBox()
-        devs = list_devices() or [f"#{opts['device_index']}"]
-        for i, d in enumerate(devs):
-            self.dev_box.addItem(f"RTL-SDR {d}", ("rtlsdr", i))
-        for label, serial in list_airspys():
-            self.dev_box.addItem(label, ("airspy", serial))
-        cur = 0
-        for i in range(self.dev_box.count()):
-            kind, val = self.dev_box.itemData(i)
-            if (opts.get("sdr") == "airspy" and kind == "airspy") or \
-                    (opts.get("sdr", "rtlsdr") != "airspy" and kind == "rtlsdr"
-                     and val == int(opts["device_index"])):
-                cur = i
-                break
-        self.dev_box.setCurrentIndex(cur)
         self.dev_box.currentIndexChanged.connect(self._device_chosen)
         dev_note = QtWidgets.QLabel("")
         self._dev_note = dev_note
@@ -1324,17 +1324,44 @@ class MainWindow(QtWidgets.QMainWindow):
             "Switch mode and step from the band plan when tuning into a new band")
         self.auto_band_chk.setChecked(bool(opts["auto_band"]))
 
-        radio = QtWidgets.QGroupBox("Radio")
+        radio = QtWidgets.QGroupBox("Radios")
         rf = QtWidgets.QFormLayout(radio)
+        # what is plugged in
+        self.found_lbl = QtWidgets.QLabel()
+        self.found_lbl.setStyleSheet("color: #a3b3c6")
+        self.found_lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        rescan = QtWidgets.QPushButton("Rescan")
+        rescan.setToolTip("Look again for plugged-in SDRs (a radio in use by another app may not show)")
+        rescan.clicked.connect(self._fill_radios)
+        found_row = QtWidgets.QHBoxLayout()
+        found_row.addWidget(self.found_lbl, 1)
+        found_row.addWidget(rescan, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        rf.addRow("Plugged in", found_row)
+        # which radio does what
         dev_row = QtWidgets.QHBoxLayout()
         dev_row.addWidget(self.dev_box, 1)
         dev_row.addWidget(dev_note)
-        rf.addRow("Device", dev_row)
+        rf.addRow("📻 Scanner", dev_row)
+        self.adsb_box = QtWidgets.QComboBox()
+        self.adsb_box.setToolTip("The dongle the Aircraft tab uses on 1090 MHz (RTL-SDR only)")
+        self.adsb_box.currentIndexChanged.connect(self._adsb_chosen)
+        self.role_warn = QtWidgets.QLabel("")
+        self.role_warn.setStyleSheet("color: #ff647c")
+        adsb_row = QtWidgets.QHBoxLayout()
+        adsb_row.addWidget(self.adsb_box, 1)
+        adsb_row.addWidget(self.role_warn)
+        rf.addRow("✈ Aircraft (1090)", adsb_row)
+        line = QtWidgets.QFrame()
+        line.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+        line.setStyleSheet("color: #233247")
+        rf.addRow(line)
+        rf.addRow(QtWidgets.QLabel("<b>Scanner settings</b>"))
         rf.addRow("Sample rate", self.rate_box)
         rf.addRow("Gain", gain_row)
         rf.addRow("PPM correction", self.ppm_spin)
         rf.addRow("Bias tee", self.bias_chk)
         rf.addRow("Band plan", self.auto_band_chk)
+        self._fill_radios()
 
         # --- Audio ---
         self.audio_dev_box = QtWidgets.QComboBox()
@@ -2129,7 +2156,59 @@ class MainWindow(QtWidgets.QMainWindow):
         self.reader.request(gain="auto" if g == "auto" else float(g))
         self.rec_btn.setChecked(False)
 
+    def _fill_radios(self):
+        """(Re)list the SDRs and fill the Scanner / Aircraft role boxes."""
+        rtls = list_devices()
+        airs = list_airspys()
+        if not rtls and self.opts.get("_opened_device", 0) != "airspy":
+            rtls = [f"#{int(self.opts['device_index'])}: RTL-SDR (in use)"]
+        found = [f"📡 {r.split(': ', 1)[-1]}" for r in rtls] + [f"📡 {a}" for a, _s in airs]
+        self.found_lbl.setText("<br>".join(found) if found else "No SDR found")
+        for box in (self.dev_box, self.adsb_box):
+            box.blockSignals(True)
+            box.clear()
+        for i, d in enumerate(rtls):
+            label = "RTL-SDR " + d
+            self.dev_box.addItem(label, ("rtlsdr", i))
+            self.adsb_box.addItem(label, i)
+        for label, serial in airs:
+            self.dev_box.addItem(label, ("airspy", serial))
+        self.adsb_box.addItem("None (Aircraft tab off)", -1)
+        cur = 0
+        for i in range(self.dev_box.count()):
+            kind, val = self.dev_box.itemData(i)
+            if (self.opts.get("sdr") == "airspy" and kind == "airspy") or \
+                    (self.opts.get("sdr", "rtlsdr") != "airspy" and kind == "rtlsdr"
+                     and val == int(self.opts["device_index"])):
+                cur = i
+                break
+        self.dev_box.setCurrentIndex(cur)
+        busy = self._open_device_index()
+        want = int(self.opts.get("adsb_device", 1 if busy == 0 else 0))
+        j = self.adsb_box.findData(want)
+        self.adsb_box.setCurrentIndex(j if j >= 0 else 0)
+        for box in (self.dev_box, self.adsb_box):
+            box.blockSignals(False)
+        self._check_roles()
+
+    def _adsb_chosen(self, _i):
+        idx = self.adsb_box.currentData()
+        if idx is None:
+            return
+        self.opts["adsb_device"] = idx
+        if hasattr(self, "aircraft_tab"):
+            self.aircraft_tab.select_device(idx)
+        self._check_roles()
+
+    def _check_roles(self):
+        d = self.dev_box.currentData()
+        a = self.adsb_box.currentData()
+        clash = d is not None and d[0] == "rtlsdr" and a == d[1]
+        self.role_warn.setText("same dongle as the scanner" if clash else "")
+
     def _device_chosen(self, i):
+        if i < 0 or self.dev_box.itemData(i) is None:
+            return
         kind, val = self.dev_box.itemData(i)
         self.opts["sdr"] = kind
         if kind == "airspy":
@@ -2139,6 +2218,8 @@ class MainWindow(QtWidgets.QMainWindow):
         now = self.opts.get("_opened_device", 0)
         same = (kind == "airspy" and now == "airspy") or (kind == "rtlsdr" and now == val)
         self._dev_note.setText("" if same else "applies after restart")
+        if hasattr(self, "role_warn"):
+            self._check_roles()
 
     def _open_device_index(self):
         d = self.opts.get("_opened_device", 0)

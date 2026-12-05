@@ -791,8 +791,19 @@ class AircraftTab(QtWidgets.QWidget):
         lay.addLayout(bar)
         lay.addWidget(split, 1)
 
-        if opts.get("adsb_autostart"):
+        if opts.get("adsb_autostart") and int(opts.get("adsb_device", 0)) >= 0:
             QtCore.QTimer.singleShot(500, lambda: self.start_btn.setChecked(True))
+
+    def select_device(self, idx):
+        """Settings > Radios picked the Aircraft dongle (-1 = none)."""
+        self.opts["adsb_device"] = idx
+        if idx is None or idx < 0:
+            if self.reader is not None:
+                self.start_btn.setChecked(False)
+            return
+        j = self.dev_box.findData(idx)
+        if j >= 0 and self.reader is None:
+            self.dev_box.setCurrentIndex(j)
 
     # ------------------------------------------------------------------
     def _toggle(self, on):

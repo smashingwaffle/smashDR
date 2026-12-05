@@ -219,7 +219,9 @@ Imports are absolute (`from smashdr.core.dsp import ...`).
   resampled 24/25 to 2.4 / 9.6 MS/s (FFT overlap-save _Resampler, 0.11x) so every 48 kHz-based
   stage still works; samples stay float (12-bit range). AsyncCapture queues complex arrays for it;
   SdrReader accepts ndarray or cu8 bytes (recordings still written as cu8). Settings device list
-  has RTL-SDR #n and Airspy <serial> (opts sdr / airspy_serial / airspy_rate_msps). Untested on
+  'Radios' group: Plugged in (USB product + serial, Rescan), roles 📻 Scanner (dev_box: RTL #n or
+  Airspy) and ✈ Aircraft (adsb_box: RTL #n or None -> opts adsb_device, AircraftTab.select_device),
+  clash warning; then Scanner settings. (opts sdr / airspy_serial / airspy_rate_msps). Untested on
   the real device. DLL from `.github/workflows/build-libairspy.yml` (MSYS2 gcc, release
   'libairspy-win64': airspy.dll + libusb-1.0.dll + libwinpthread-1.dll).
 - `core/notify.py` phone alerts via ntfy.sh (free app, private topic in Settings >
