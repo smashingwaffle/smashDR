@@ -44,7 +44,7 @@ jobs:
       - name: Build airspy.dll with plain gcc (upstream CMake wants pthreads-win32 files)
         run: |
           cd src/libairspy/src
-          gcc -O2 -shared -o airspy.dll airspy.c iqconverter_float.c iqconverter_int16.c \
+          gcc -std=gnu11 -O2 -shared -o airspy.dll airspy.c iqconverter_float.c iqconverter_int16.c \
             $(pkgconf --cflags libusb-1.0) $(pkgconf --libs libusb-1.0) -lpthread \
             -static-libgcc -Wl,--output-def,airspy.def
           ls -l airspy.dll && grep -c airspy_ airspy.def
