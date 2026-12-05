@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.13.2"
+VERSION = "0.13.3"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -49,6 +49,7 @@ ANALOG_MAX_S = 30.0         # analog: transcribe in chunks if the squelch stays 
 WF_SPLIT = 3                # waterfall rows per USB block (~27 rows/s at 2.4 MS/s)
 TAG_CHARS = 12              # preset tags on the spectrum are cut to this length
 RATES_MSPS = [2.4, 1.92, 1.2, 0.96]
+RTL_RANGE_HZ = (24e6, 1766e6)       # RTL-SDR Blog V4 (R828D)
 AIRSPY_RATES_MSPS = [2.4, 9.6]      # Airspy R2 2.5 / 10 MS/s, resampled 24/25
 STEPS_HZ = [1000, 2500, 5000, 6250, 7500, 8330, 10000, 12500, 15000, 20000,
             25000, 50000, 100000, 200000]
@@ -938,6 +939,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(f"smashDR {VERSION}")
         self._place_main_window(opts.get("main_geometry"))
         self.sdr = sdr
+        self.freq_range = getattr(sdr, "freq_range_hz", RTL_RANGE_HZ)
         self.opts = opts
 
         self.target_hz = int(round(float(opts["freq_mhz"]) * 1e6))
@@ -1011,6 +1013,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # --- row 1: VFO, band label, modes ---
         self.vfo = FreqDisplay(self.target_hz)
+        self.vfo.set_range(*self.freq_range)
         self.vfo.step_hz = self.step_hz
         self.vfo.changed.connect(lambda hz: self._tune(hz, follow=True))
         mhz = QtWidgets.QLabel("MHz")
@@ -1324,6 +1327,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ppm_spin.setRange(-100, 100)
         self.ppm_spin.setValue(int(opts["ppm"]))
         self.ppm_spin.valueChanged.connect(lambda v: self.reader.request(ppm=v))
+        if getattr(self.sdr, "kind", "") == "airspy":
+            self.ppm_spin.setEnabled(False)
+            self.ppm_spin.setToolTip("Airspy has a 0.5 ppm TCXO: no correction needed")
 
         self.bias_chk = QtWidgets.QCheckBox("Power an LNA / active antenna through the coax")
         self.bias_chk.setChecked(bool(opts["bias_tee"]))
@@ -1661,7 +1667,8 @@ class MainWindow(QtWidgets.QMainWindow):
         hz = float(hz)
         if snap:
             hz = round(hz / self.step_hz) * self.step_hz
-        hz = int(round(min(max(hz, 24e6), 1766e6)))
+        lo, hi = self.freq_range
+        hz = int(round(min(max(hz, lo), hi)))
         if self.opts.get("debug_tune", True):          # temporary: chasing the click-jump bug
             import inspect
             caller = inspect.stack()[1].function

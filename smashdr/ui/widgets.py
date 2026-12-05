@@ -46,8 +46,14 @@ class FreqDisplay(QtWidgets.QWidget):
     def value(self) -> int:
         return self._hz
 
+    def set_range(self, lo_hz, hi_hz):
+        """Tuning limits of the radio in use (RTL-SDR V4 24-1766, Airspy 24-1800 MHz)."""
+        self._lo, self._hi = int(lo_hz), int(hi_hz)
+        self.setValue(self._hz)
+
     def setValue(self, hz: int):
-        self._hz = max(F_MIN_HZ, min(F_MAX_HZ, int(round(hz))))
+        lo, hi = getattr(self, "_lo", F_MIN_HZ), getattr(self, "_hi", F_MAX_HZ)
+        self._hz = max(lo, min(hi, int(round(hz))))
         self.update()
 
     def _user_set(self, hz: int):

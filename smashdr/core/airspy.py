@@ -159,6 +159,7 @@ class Airspy:
     """pyrtlsdr-like wrapper. Exposed rates: 2.4 MS/s (from 2.5) and 9.6 MS/s (from 10)."""
 
     kind = "airspy"
+    freq_range_hz = (24e6, 1800e6)      # R2 / Mini (R820T2): 24-1800 MHz; HF only via a SpyVerter
     gain_unit = "step"
     valid_gains_db = GAIN_STEPS
 
