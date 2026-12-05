@@ -1,0 +1,301 @@
+"""
+airspy.py - Airspy R2 / Mini through libairspy (ctypes), shaped like pyrtlsdr's RtlSdr so the
+receiver can use either.
+
+    dev = Airspy()                       # first Airspy found (Airspy(serial=0x...) for a given one)
+    dev.sample_rate = 2.4e6              # exposed rate: the R2 runs at 2.5 MS/s, resampled 24/25
+    dev.center_freq = 145.0e6
+    dev.gain = 12                        # linearity gain step 0..21, or "auto" (LNA + mixer AGC)
+    dev.read_iq_async(callback)          # callback(complex64 ndarray), ~110 ms per block
+    dev.cancel_read_async(); dev.close()
+
+Why resample: everything downstream (channelizers to 48 kHz, 9.6/96/480 kHz stages) wants a
+rate that is a multiple of 48 kHz; 2.5 MS/s is not, 2.4 MS/s is. 10 MS/s -> 9.6 MS/s the same way.
+The resampler is FFT based (overlap-save, smooth band edge), so it costs little and keeps the
+Airspy's 12-bit dynamic range (samples stay float, never squeezed into 8 bits).
+
+DLL: airspy.dll / libairspy.dll (+ libusb-1.0.dll) next to main.py or in lib/. The smashDR
+GitHub release "libairspy for Windows" has them (built by .github/workflows/build-libairspy.yml).
+"""
+
+import ctypes
+import os
+import threading
+
+import numpy as np
+
+from smashdr.paths import LIB_DIRS
+
+LIB_NAMES = ("airspy.dll", "libairspy.dll", "libairspy-0.dll", "libairspy.so.0", "libairspy.so",
+             "libairspy.dylib")
+SAMPLE_FLOAT32_IQ = 0
+GAIN_STEPS = list(range(22))            # linearity gain 0..21
+
+_lib = None
+
+
+class AirspyError(OSError):
+    pass
+
+
+def load_lib():
+    global _lib
+    if _lib is not None:
+        return _lib
+    errs = []
+    for d in LIB_DIRS:
+        if os.name == "nt" and d.exists():
+            try:
+                os.add_dll_directory(str(d))
+            except (OSError, AttributeError):
+                pass
+    for d in list(LIB_DIRS) + [None]:
+        for n in LIB_NAMES:
+            p = str(d / n) if d is not None else n
+            if d is not None and not (d / n).exists():
+                continue
+            try:
+                lib = ctypes.CDLL(p)
+                break
+            except OSError as e:
+                errs.append(f"{p}: {e}")
+        else:
+            continue
+        break
+    else:
+        raise AirspyError("libairspy not found: put airspy.dll (+ libusb-1.0.dll) next to main.py "
+                          "or in lib/ (GitHub release 'libairspy for Windows')"
+                          + (f" [{'; '.join(errs[-2:])}]" if errs else ""))
+    _bind(lib)
+    if lib.airspy_init() != 0:
+        raise AirspyError("airspy_init failed")
+    _lib = lib
+    return lib
+
+
+class _Transfer(ctypes.Structure):
+    _fields_ = [("device", ctypes.c_void_p), ("ctx", ctypes.c_void_p), ("samples", ctypes.c_void_p),
+                ("sample_count", ctypes.c_int), ("dropped_samples", ctypes.c_uint64),
+                ("sample_type", ctypes.c_int)]
+
+
+_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(_Transfer))
+
+
+def _bind(lib):
+    P = ctypes.c_void_p
+    u8, u32 = ctypes.c_uint8, ctypes.c_uint32
+    sig = {
+        "airspy_init": ([], ctypes.c_int),
+        "airspy_list_devices": ([ctypes.POINTER(ctypes.c_uint64), ctypes.c_int], ctypes.c_int),
+        "airspy_open_sn": ([ctypes.POINTER(P), ctypes.c_uint64], ctypes.c_int),
+        "airspy_open": ([ctypes.POINTER(P)], ctypes.c_int),
+        "airspy_close": ([P], ctypes.c_int),
+        "airspy_get_samplerates": ([P, ctypes.POINTER(u32), u32], ctypes.c_int),
+        "airspy_set_samplerate": ([P, u32], ctypes.c_int),
+        "airspy_set_sample_type": ([P, ctypes.c_int], ctypes.c_int),
+        "airspy_set_freq": ([P, u32], ctypes.c_int),
+        "airspy_set_linearity_gain": ([P, u8], ctypes.c_int),
+        "airspy_set_lna_agc": ([P, u8], ctypes.c_int),
+        "airspy_set_mixer_agc": ([P, u8], ctypes.c_int),
+        "airspy_set_vga_gain": ([P, u8], ctypes.c_int),
+        "airspy_set_rf_bias": ([P, u8], ctypes.c_int),
+        "airspy_start_rx": ([P, _CB, P], ctypes.c_int),
+        "airspy_stop_rx": ([P], ctypes.c_int),
+        "airspy_is_streaming": ([P], ctypes.c_int),
+    }
+    for name, (args, res) in sig.items():
+        f = getattr(lib, name)
+        f.argtypes, f.restype = args, res
+
+
+def list_serials():
+    """Serial numbers of attached Airspys ([] if none or no libairspy)."""
+    try:
+        lib = load_lib()
+    except OSError:
+        return []
+    buf = (ctypes.c_uint64 * 8)()
+    n = lib.airspy_list_devices(buf, 8)
+    return [int(buf[i]) for i in range(max(0, n))]
+
+
+class _Resampler:
+    """Exact-ratio (up/down) resampling by FFT overlap-save; a smooth taper at the new band edge."""
+
+    def __init__(self, up, down, seg=10_000, guard=400):
+        self.up, self.down = up, down
+        self.nin = down * seg                  # FFT length in
+        self.nout = up * seg
+        self.gin = down * guard                # samples kept from the previous block on each side
+        self.gout = up * guard
+        self.buf = np.zeros(2 * self.gin, np.complex64)   # starts with silence
+        k = self.nout // 2
+        taper = np.ones(self.nout, np.float32)
+        edge = max(8, int(k * 0.04))
+        ramp = 0.5 * (1 + np.cos(np.linspace(0, np.pi, edge)))
+        taper[k - edge:k] = ramp
+        taper[k:k + edge] = ramp[::-1]
+        self.win = taper * (self.nout / self.nin)
+        self.k = k
+
+    def process(self, x):
+        self.buf = np.concatenate([self.buf, x.astype(np.complex64, copy=False)])
+        out = []
+        step = self.nin - 2 * self.gin
+        while len(self.buf) >= self.nin:
+            X = np.fft.fft(self.buf[:self.nin])
+            Y = np.zeros(self.nout, np.complex64)
+            k = self.k
+            Y[:k] = X[:k]
+            Y[-k:] = X[-k:]
+            y = np.fft.ifft(Y * self.win)
+            out.append(y[self.gout:self.nout - self.gout].astype(np.complex64))
+            self.buf = self.buf[step:]
+        return np.concatenate(out) if out else np.zeros(0, np.complex64)
+
+
+class Airspy:
+    """pyrtlsdr-like wrapper. Exposed rates: 2.4 MS/s (from 2.5) and 9.6 MS/s (from 10)."""
+
+    kind = "airspy"
+    gain_unit = "step"
+    valid_gains_db = GAIN_STEPS
+
+    def __init__(self, serial=None):
+        self.lib = load_lib()
+        self.dev = ctypes.c_void_p()
+        r = (self.lib.airspy_open_sn(ctypes.byref(self.dev), ctypes.c_uint64(serial)) if serial
+             else self.lib.airspy_open(ctypes.byref(self.dev)))
+        if r != 0:
+            raise AirspyError(f"airspy_open failed ({r}): is it plugged in, or open in another app (SDR#)?")
+        self.serial = serial
+        self._rate = 2.4e6
+        self._native = 2_500_000
+        self._freq = 100e6
+        self._gain = "auto"
+        self._cb_ref = None
+        self._user_cb = None
+        self._rs = None
+        self._lock = threading.Lock()
+        self._acc, self._acc_n = [], 0
+        self.block = 262_144
+        self.lib.airspy_set_sample_type(self.dev, SAMPLE_FLOAT32_IQ)
+        self.sample_rate = 2.4e6
+        self.gain = "auto"
+
+    # --- pyrtlsdr-style properties ---
+    @property
+    def sample_rate(self):
+        return self._rate
+
+    @sample_rate.setter
+    def sample_rate(self, rate):
+        rate = 9.6e6 if float(rate) > 5e6 else 2.4e6
+        native = 10_000_000 if rate > 5e6 else 2_500_000
+        streaming = self._cb_ref is not None and self.lib.airspy_is_streaming(self.dev)
+        if streaming:                          # the rate can only change while stopped
+            self.lib.airspy_stop_rx(self.dev)
+        if self.lib.airspy_set_samplerate(self.dev, native) != 0:
+            raise AirspyError(f"Airspy can't run at {native / 1e6} MS/s")
+        self._rate, self._native = rate, native
+        with self._lock:
+            self._rs = _Resampler(24, 25)
+            self.block = int(rate * 0.11) // 4096 * 4096
+            self._acc, self._acc_n = [], 0
+        if streaming:
+            self.lib.airspy_start_rx(self.dev, self._cb_ref, None)
+
+    @property
+    def center_freq(self):
+        return self._freq
+
+    @center_freq.setter
+    def center_freq(self, hz):
+        hz = float(hz)
+        if self.lib.airspy_set_freq(self.dev, int(round(hz))) != 0:
+            raise AirspyError(f"Airspy can't tune {hz / 1e6:.3f} MHz (24-1800 MHz)")
+        self._freq = hz
+
+    @property
+    def gain(self):
+        return self._gain
+
+    @gain.setter
+    def gain(self, g):
+        if g == "auto" or g is None:
+            self.lib.airspy_set_lna_agc(self.dev, 1)
+            self.lib.airspy_set_mixer_agc(self.dev, 1)
+            self.lib.airspy_set_vga_gain(self.dev, 10)
+            self._gain = "auto"
+        else:
+            v = int(max(0, min(21, round(float(g)))))
+            self.lib.airspy_set_lna_agc(self.dev, 0)
+            self.lib.airspy_set_mixer_agc(self.dev, 0)
+            self.lib.airspy_set_linearity_gain(self.dev, v)
+            self._gain = float(v)
+
+    @property
+    def freq_correction(self):
+        return 0
+
+    @freq_correction.setter
+    def freq_correction(self, _ppm):
+        pass                                  # TCXO, ~0.5 ppm: nothing to correct
+
+    def set_bias_tee(self, on):
+        self.lib.airspy_set_rf_bias(self.dev, 1 if on else 0)
+
+    # --- streaming ---
+    def _on_transfer(self, tp):
+        t = tp.contents
+        n = t.sample_count
+        if n <= 0 or not t.samples:
+            return 0
+        x = np.ctypeslib.as_array(ctypes.cast(t.samples, ctypes.POINTER(ctypes.c_float)), (2 * n,))
+        iq = x.view(np.complex64).copy()
+        with self._lock:
+            y = self._rs.process(iq)
+            if len(y):
+                self._acc.append(y)
+                self._acc_n += len(y)
+            if self._acc_n >= self.block:
+                blk = np.concatenate(self._acc)
+                self._acc, self._acc_n = [], 0
+            else:
+                blk = None
+        if blk is not None and self._user_cb is not None:
+            try:
+                self._user_cb(blk)
+            except Exception:                 # never let Python errors unwind into C
+                pass
+        return 0
+
+    def read_iq_async(self, callback):
+        """Start streaming; returns when cancelled (same shape as pyrtlsdr's read_bytes_async)."""
+        self._user_cb = callback
+        self._cb_ref = _CB(self._on_transfer)
+        r = self.lib.airspy_start_rx(self.dev, self._cb_ref, None)
+        if r != 0:
+            raise AirspyError(f"airspy_start_rx failed ({r})")
+        self._stop = threading.Event()
+        while not self._stop.wait(0.2):
+            if not self.lib.airspy_is_streaming(self.dev):
+                raise AirspyError("Airspy stopped streaming (unplugged?)")
+
+    def cancel_read_async(self):
+        try:
+            self.lib.airspy_stop_rx(self.dev)
+        finally:
+            ev = getattr(self, "_stop", None)
+            if ev is not None:
+                ev.set()
+
+    def close(self):
+        try:
+            self.cancel_read_async()
+        except Exception:
+            pass
+        if self.dev:
+            self.lib.airspy_close(self.dev)
+            self.dev = ctypes.c_void_p()

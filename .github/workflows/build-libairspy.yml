@@ -1,0 +1,74 @@
+# Builds libairspy (Airspy R2 / Mini host library, https://github.com/airspy/airspyone_host)
+# for Windows x64 with MSYS2 / MinGW-w64 from a pinned tag and publishes it as a release asset,
+# so smashDR can use an Airspy without a local C toolchain.
+#
+# Download: GitHub repo page -> Releases -> "libairspy for Windows" -> unzip next to main.py
+# (or in lib/): airspy.dll, libusb-1.0.dll, libwinpthread-1.dll.
+
+name: Build libairspy (Windows DLL)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-libairspy.yml
+
+permissions:
+  contents: write
+
+env:
+  AIRSPY_TAG: v1.0.10
+  RELEASE_TAG: libairspy-win64
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-libusb
+            mingw-w64-x86_64-pkgconf
+
+      - name: Fetch airspyone_host at the pinned tag
+        run: |
+          git clone --depth 1 --branch "$AIRSPY_TAG" https://github.com/airspy/airspyone_host src
+
+      - name: Build airspy.dll (plain gcc: the upstream CMake wants pthreads-win32 files)
+        run: |
+          cd src/libairspy/src
+          gcc -O2 -shared -o airspy.dll airspy.c iqconverter_float.c iqconverter_int16.c \
+            $(pkgconf --cflags libusb-1.0) $(pkgconf --libs libusb-1.0) -lpthread \
+            -static-libgcc -Wl,--output-def,airspy.def
+          ls -l airspy.dll && grep -c airspy_ airspy.def
+
+      - name: Collect
+        run: |
+          mkdir out
+          cp src/libairspy/src/airspy.dll out/airspy.dll
+          cp /mingw64/bin/libusb-1.0.dll out/
+          cp /mingw64/bin/libwinpthread-1.dll out/ || true
+          sed -n '1,30p' src/libairspy/src/airspy.c > out/libairspy-LICENSE.txt   # BSD notice in the source
+          echo "airspyone_host $AIRSPY_TAG, MinGW-w64 x64, built by smashDR CI" > out/airspy-SOURCE.txt
+          echo "Source: https://github.com/airspy/airspyone_host/tree/$AIRSPY_TAG" >> out/airspy-SOURCE.txt
+          ldd out/airspy.dll || true
+          sha256sum out/* > out/SHA256SUMS.txt
+          ls -l out
+
+      - name: Publish release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out && 7z a ../libairspy-win64.zip * && cd ..
+          gh release delete "$RELEASE_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+          gh release create "$RELEASE_TAG" libairspy-win64.zip out/airspy.dll out/libusb-1.0.dll -R "$GITHUB_REPOSITORY" \
+            --title "libairspy for Windows" \
+            --notes "airspy.dll (x64) + libusb-1.0.dll built from airspy/airspyone_host@$AIRSPY_TAG. Unzip libairspy-win64.zip next to main.py (or in lib/). Source link in airspy-SOURCE.txt."

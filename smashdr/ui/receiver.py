@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -49,6 +49,7 @@ ANALOG_MAX_S = 30.0         # analog: transcribe in chunks if the squelch stays 
 WF_SPLIT = 3                # waterfall rows per USB block (~27 rows/s at 2.4 MS/s)
 TAG_CHARS = 12              # preset tags on the spectrum are cut to this length
 RATES_MSPS = [2.4, 1.92, 1.2, 0.96]
+AIRSPY_RATES_MSPS = [2.4, 9.6]      # Airspy R2 2.5 / 10 MS/s, resampled 24/25
 STEPS_HZ = [1000, 2500, 5000, 6250, 7500, 8330, 10000, 12500, 15000, 20000,
             25000, 50000, 100000, 200000]
 PALETTES = ["sdr", "inferno", "viridis", "plasma", "magma"]
@@ -119,15 +120,10 @@ _setup_dll_path()
 
 try:
     from rtlsdr import RtlSdr
+    _RTL_ERR = None
 except Exception as e:  # missing DLL shows up as ImportError/OSError
-    print("\n[!] Could not load librtlsdr:", e)
-    reason = _diagnose_rtlsdr_dll() if sys.platform == "win32" else None
-    if reason:
-        print("    " + reason + "\n")
-    else:
-        print("    rtlsdr.dll itself loads fine, so pyrtlsdr can't find it.")
-        print(f"    Folder searched: {HERE}\n")
-    sys.exit(1)
+    RtlSdr = None
+    _RTL_ERR = e         # only fatal when an RTL-SDR is the chosen radio (see open_sdr)
 
 from PyQt6 import QtCore, QtGui, QtWidgets  # noqa: E402
 import pyqtgraph as pg  # noqa: E402
@@ -154,6 +150,8 @@ pg.setConfigOptions(imageAxisOrder="row-major", antialias=False)
 
 def list_devices() -> list:
     """Names of attached RTL-SDR devices (best effort)."""
+    if RtlSdr is None:
+        return []
     try:
         import ctypes
         from rtlsdr import librtlsdr as _l
@@ -163,6 +161,15 @@ def list_devices() -> list:
         fn.restype = ctypes.c_char_p
         fn.argtypes = [ctypes.c_uint32]
         return [f"#{i}: {fn(i).decode(errors='replace')}" for i in range(count)]
+    except Exception:
+        return []
+
+
+def list_airspys() -> list:
+    """[(label, serial)] for attached Airspys (empty without libairspy)."""
+    try:
+        from smashdr.core import airspy
+        return [(f"Airspy {s:016X}", s) for s in airspy.list_serials()]
     except Exception:
         return []
 
@@ -508,13 +515,21 @@ class SdrReader(QtCore.QThread):
                 self._flush -= 1
                 continue
 
-            if self._rec:
-                self._rec.write(raw)
-                self._rec_bytes += len(raw)
-
-            u8 = np.frombuffer(raw, dtype=np.uint8)
-            clip = 100.0 * np.count_nonzero((u8 == 0) | (u8 == 255)) / len(u8)
-            iq = cu8_to_iq(raw)
+            if isinstance(raw, np.ndarray):                # Airspy: float IQ, about -1..+1
+                iq = raw
+                f = iq.view(np.float32)
+                clip = 100.0 * np.count_nonzero(np.abs(f) >= 0.99) / len(f)
+                if self._rec:
+                    cu8 = np.clip(np.rint(f * 128.0 + 127.4), 0, 255).astype(np.uint8)
+                    self._rec.write(cu8.tobytes())
+                    self._rec_bytes += len(cu8)
+            else:
+                if self._rec:
+                    self._rec.write(raw)
+                    self._rec_bytes += len(raw)
+                u8 = np.frombuffer(raw, dtype=np.uint8)
+                clip = 100.0 * np.count_nonzero((u8 == 0) | (u8 == 255)) / len(u8)
+                iq = cu8_to_iq(raw)
             # waterfall rows from sub-blocks (faster scroll); spectrum = their mean
             rows = np.stack([power_spectrum_db(b) for b in np.array_split(iq, WF_SPLIT)])
             spec = 10.0 * np.log10(np.mean(10.0 ** (rows / 10.0), axis=0))
@@ -923,8 +938,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         tabs = self.tabs = QtWidgets.QTabWidget()
         tabs.addTab(self._build_receiver_tab(), "Receiver")
-        self.aircraft_tab = AircraftTab(opts, list_devices(),
-                                        int(opts.get("_opened_device", opts["device_index"])))
+        self.aircraft_tab = AircraftTab(opts, list_devices(), self._open_device_index())
         tabs.addTab(self.aircraft_tab, "Aircraft")
         self.aircraft_tab.emergency.connect(self._aircraft_emergency)
         self.aircraft_tab.tune_request.connect(self._sat_tune)
@@ -1249,17 +1263,30 @@ class MainWindow(QtWidgets.QMainWindow):
         # --- Radio ---
         self.dev_box = QtWidgets.QComboBox()
         devs = list_devices() or [f"#{opts['device_index']}"]
-        self.dev_box.addItems(devs)
-        self.dev_box.setCurrentIndex(min(int(opts["device_index"]), len(devs) - 1))
+        for i, d in enumerate(devs):
+            self.dev_box.addItem(f"RTL-SDR {d}", ("rtlsdr", i))
+        for label, serial in list_airspys():
+            self.dev_box.addItem(label, ("airspy", serial))
+        cur = 0
+        for i in range(self.dev_box.count()):
+            kind, val = self.dev_box.itemData(i)
+            if (opts.get("sdr") == "airspy" and kind == "airspy") or \
+                    (opts.get("sdr", "rtlsdr") != "airspy" and kind == "rtlsdr"
+                     and val == int(opts["device_index"])):
+                cur = i
+                break
+        self.dev_box.setCurrentIndex(cur)
         self.dev_box.currentIndexChanged.connect(self._device_chosen)
         dev_note = QtWidgets.QLabel("")
         self._dev_note = dev_note
 
         self.rate_box = QtWidgets.QComboBox()
-        for r in RATES_MSPS:
+        rates = AIRSPY_RATES_MSPS if getattr(self.sdr, "kind", "") == "airspy" else RATES_MSPS
+        for r in rates:
             self.rate_box.addItem(f"{r} MS/s", r * 1e6)
+        cur_rate = float(self.sdr.sample_rate) / 1e6
         self.rate_box.setCurrentIndex(
-            min(range(len(RATES_MSPS)), key=lambda i: abs(RATES_MSPS[i] - float(opts["rate_msps"]))))
+            min(range(len(rates)), key=lambda i: abs(rates[i] - cur_rate)))
         self.rate_box.currentIndexChanged.connect(self._set_rate)
 
         self._gains = list(self.sdr.valid_gains_db)
@@ -2086,8 +2113,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rec_btn.setChecked(False)
 
     def _update_gain_label(self):
+        unit = getattr(self.sdr, "gain_unit", "dB")
+        v = self._gains[self.gain_slider.value()]
         self.gain_lbl.setText("auto" if self.gain_auto.isChecked()
-                              else f"{self._gains[self.gain_slider.value()]:.1f} dB")
+                              else (f"{v:.0f} / 21" if unit == "step" else f"{v:.1f} dB"))
 
     def _gain_text(self):
         return "auto" if self.gain_auto.isChecked() else \
@@ -2100,12 +2129,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.reader.request(gain="auto" if g == "auto" else float(g))
         self.rec_btn.setChecked(False)
 
-    def _device_chosen(self, idx):
-        self.opts["device_index"] = idx
-        self._dev_note.setText("applies after restart" if idx != self._open_device_index() else "")
+    def _device_chosen(self, i):
+        kind, val = self.dev_box.itemData(i)
+        self.opts["sdr"] = kind
+        if kind == "airspy":
+            self.opts["airspy_serial"] = val
+        else:
+            self.opts["device_index"] = val
+        now = self.opts.get("_opened_device", 0)
+        same = (kind == "airspy" and now == "airspy") or (kind == "rtlsdr" and now == val)
+        self._dev_note.setText("" if same else "applies after restart")
 
     def _open_device_index(self):
-        return int(self.opts.get("_opened_device", 0))
+        d = self.opts.get("_opened_device", 0)
+        return -1 if d == "airspy" else int(d)
 
     def _demod_opts_changed(self, *_):
         self.reader.request(demod_opts={
@@ -2412,7 +2449,9 @@ class MainWindow(QtWidgets.QMainWindow):
             mode=self.mode,
             step_hz=self.step_hz,
             gain=self._gain_text(),
-            rate_msps=self.rate_box.currentData() / 1e6,
+            **({"airspy_rate_msps": self.rate_box.currentData() / 1e6}
+               if getattr(self.sdr, "kind", "") == "airspy"
+               else {"rate_msps": self.rate_box.currentData() / 1e6}),
             ppm=self.ppm_spin.value(),
             bias_tee=self.bias_chk.isChecked(),
             auto_band=self.auto_band_chk.isChecked(),
@@ -2492,7 +2531,31 @@ def resolve_options(args) -> dict:
     return opts
 
 
-def open_sdr(opts) -> RtlSdr:
+def open_sdr(opts):
+    if opts.get("sdr") == "airspy":
+        from smashdr.core import airspy
+        try:
+            sdr = airspy.Airspy(serial=opts.get("airspy_serial") or None)
+        except Exception as e:
+            print("\n[!] Could not open the Airspy:", e)
+            print("    - Is SDR# (or another app) holding it?  - Is airspy.dll + libusb-1.0.dll next to")
+            print("      main.py or in lib/?  Falling back to the RTL-SDR.\n")
+            opts["sdr"] = "rtlsdr"
+            return open_sdr(opts)
+        opts["_opened_device"] = "airspy"
+        sdr.sample_rate = 9.6e6 if float(opts.get("airspy_rate_msps", 2.4)) > 5 else 2.4e6
+        sdr.center_freq = float(opts["freq_mhz"]) * 1e6 + min(300e3, sdr.sample_rate * 0.1)
+        sdr.gain = "auto" if opts["gain"] == "auto" else float(opts["gain"])
+        if opts.get("bias_tee"):
+            sdr.set_bias_tee(True)
+        print(f"[ok] Airspy open: {sdr.sample_rate / 1e6:.1f} MS/s (resampled), "
+              f"centre {sdr.center_freq / 1e6:.5f} MHz, gain {sdr.gain}")
+        return sdr
+    if RtlSdr is None:
+        print("\n[!] Could not load librtlsdr:", _RTL_ERR)
+        reason = _diagnose_rtlsdr_dll() if sys.platform == "win32" else None
+        print("    " + (reason or f"rtlsdr.dll loads, but pyrtlsdr can't find it ({HERE})") + "\n")
+        sys.exit(1)
     idx = int(opts["device_index"])
     try:
         sdr = RtlSdr(device_index=idx)

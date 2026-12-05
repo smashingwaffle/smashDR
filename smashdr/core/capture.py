@@ -1,4 +1,5 @@
-"""capture.py - gap-free RTL-SDR streaming (rtlsdr_read_async -> queue)."""
+"""capture.py - gap-free SDR streaming into a queue: RTL-SDR (rtlsdr_read_async -> uint8 bytes)
+or Airspy (read_iq_async -> complex64 arrays)."""
 
 import queue
 import threading
@@ -31,9 +32,18 @@ class AsyncCapture(threading.Thread):
         except queue.Full:
             self.dropped += 1
 
+    def _cb_iq(self, iq):
+        try:
+            self.q.put_nowait(iq)                  # complex64 ndarray (Airspy: keeps 12-bit range)
+        except queue.Full:
+            self.dropped += 1
+
     def run(self):
         try:
-            self.sdr.read_bytes_async(self._cb, self.nbytes)
+            if hasattr(self.sdr, "read_iq_async"):
+                self.sdr.read_iq_async(self._cb_iq)
+            else:
+                self.sdr.read_bytes_async(self._cb, self.nbytes)
         except Exception as e:
             self.error = e
 

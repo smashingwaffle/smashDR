@@ -214,6 +214,14 @@ Imports are absolute (`from smashdr.core.dsp import ...`).
   smtile:// on the tile hosts + unpkg (Leaflet) in all three map pages. Files in user/cache/tiles/
   <host>/<path>, refreshed after 60 days when online, old copy served when offline. View-based
   only: no bulk prefetch (Esri/CARTO/OSM terms).
+- Airspy R2/Mini: `core/airspy.py` (ctypes libairspy, pyrtlsdr-like: sample_rate/center_freq/
+  gain (linearity 0..21 or auto = LNA+mixer AGC)/set_bias_tee/read_iq_async). Native 2.5 / 10 MS/s
+  resampled 24/25 to 2.4 / 9.6 MS/s (FFT overlap-save _Resampler, 0.11x) so every 48 kHz-based
+  stage still works; samples stay float (12-bit range). AsyncCapture queues complex arrays for it;
+  SdrReader accepts ndarray or cu8 bytes (recordings still written as cu8). Settings device list
+  has RTL-SDR #n and Airspy <serial> (opts sdr / airspy_serial / airspy_rate_msps). Untested on
+  the real device. DLL from `.github/workflows/build-libairspy.yml` (MSYS2 gcc, release
+  'libairspy-win64': airspy.dll + libusb-1.0.dll + libwinpthread-1.dll).
 - `core/notify.py` phone alerts via ntfy.sh (free app, private topic in Settings >
   Phone alerts): aircraft emergencies + P25/DMR emergency flag. Background thread.
 - Don't change `.vscode/launch.json` casually: Stefaan may have local edits,
@@ -230,5 +238,6 @@ rate, gain, target frequency. Decoder stages should run on a file first,
 live SDR second.
 
 ## Native libs (not in git)
+Airspy: airspy.dll + libusb-1.0.dll + libwinpthread-1.dll (release libairspy-win64) next to main.py or in lib/.
 rtlsdr.dll + msvcr100.dll + pthreadVC2.dll from the rtl-sdr-blog release (x64; libusb is built in), next to
 the scripts or in `lib/`. The V4 needs the rtl-sdr-blog fork of librtlsdr.
