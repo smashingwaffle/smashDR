@@ -48,6 +48,9 @@ Imports are absolute (`from smashdr.core.dsp import ...`).
   SdrReader (processing thread)
 - `core/dsp.py` block DSP with state: Channelizer (NCO + FFT overlap-save
   decimator), Demod (NFM/AM/WFM -> 48 kHz, gate, limiter, click-free switches)
+- Adjustable bandwidth (like SDR#): drag the yellow channel region's edges (NFM/AM/WFM, symmetric
+  around the tuned freq; body not draggable). dsp.BW_LIMITS, Demod.set_bandwidth/half_bw (rebuilds the
+  channelizer; AM audio LP follows), opts bw_hz {mode: half}, BW label next to Step (double-click = reset).
 - `ui/widgets.py` FreqDisplay (VFO) and LevelMeter
 - Wheel over spectrum/waterfall/strips: 1 step; Shift = 2x step, Alt = half step (Alt+wheel comes in
   as a horizontal wheel in Qt: use angleDelta x or y), Ctrl = zoom, middle-drag pan (past the span

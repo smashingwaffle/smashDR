@@ -30,6 +30,8 @@ MODES = {
     "DSTAR": {"half_bw": 6_250.0, "chan_rate": 48_000},    # Icom D-STAR (GMSK)
 }
 DIGITAL_MODES = {"P25", "DMR", "YSF", "DSTAR"}
+# user-adjustable channel half-width (drag the region edges), per analog mode
+BW_LIMITS = {"NFM": (2_500.0, 20_000.0), "AM": (1_500.0, 15_000.0), "WFM": (30_000.0, 115_000.0)}
 
 
 # --------------------------------------------------------------------------
@@ -182,6 +184,7 @@ class Demod:
 
     def __init__(self):
         self.mpx = None
+        self.bw = {}                                  # mode -> half-width override (Hz)
         self.mode = "NFM"
         self.nfm_deemph_us = 750
         self.wfm_deemph_us = 75
@@ -203,8 +206,25 @@ class Demod:
         self.rate = float(rate)
         self.offset = float(offset_hz)
         m = MODES[self.mode]
-        self.chan = Channelizer(self.rate, m["chan_rate"], m["half_bw"], self.offset)
+        self.chan = Channelizer(self.rate, m["chan_rate"], self.half_bw(), self.offset)
         self._build_post()
+
+    def half_bw(self, mode=None):
+        mode = mode or self.mode
+        return float(self.bw.get(mode, MODES[mode]["half_bw"]))
+
+    def set_bandwidth(self, half_hz, mode=None):
+        """Channel filter half-width for an analog mode (None = default). Rebuilds the filter."""
+        mode = mode or self.mode
+        if mode not in BW_LIMITS:
+            return
+        if half_hz is None:
+            self.bw.pop(mode, None)
+        else:
+            lo, hi = BW_LIMITS[mode]
+            self.bw[mode] = min(max(float(half_hz), lo), hi)
+        if mode == self.mode and self.rate and self.chan is not None:
+            self.configure(self.rate, self.offset)
 
     def set_mode(self, mode: str):
         if mode != self.mode and self.rate:
@@ -248,7 +268,8 @@ class Demod:
             # 3 kHz deviation at 1 kHz -> 0.3 FS (de-emphasis lifts lows ~+9 dB)
             self.scale = 0.3 / (2 * np.pi * 3000 / fs)
         elif self.mode == "AM":
-            bp = lowpass_taps(1023, 4500 / fs) - lowpass_taps(1023, 200 / fs)
+            af = min(max(self.half_bw() * 0.9, 1_500), 10_000)    # audio follows the bandwidth
+            bp = lowpass_taps(1023, af / fs) - lowpass_taps(1023, 200 / fs)
             self.audio_fir = StreamFir(bp.astype(np.float32), np.float32)
             self.deemph = None
             self.carrier = None

@@ -34,13 +34,13 @@ from smashdr.core import bandplan
 from smashdr.core import settings as cfg
 from smashdr.core import codes, flightaware, notify, places, transcribe
 from smashdr.core.capture import AsyncCapture
-from smashdr.core.dsp import DIGITAL_MODES, FFT_SIZE, MODES, Demod, cu8_to_iq, power_spectrum_db
+from smashdr.core.dsp import BW_LIMITS, DIGITAL_MODES, FFT_SIZE, MODES, Demod, cu8_to_iq, power_spectrum_db
 
 from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -230,6 +230,8 @@ class SdrReader(QtCore.QThread):
         self.demod.set_options(nfm_deemph_us=opts["nfm_deemph_us"],
                                wfm_deemph_us=opts["wfm_deemph_us"],
                                ctcss_filter=opts["ctcss_filter"])
+        for m, h in (opts.get("bw_hz") or {}).items():
+            self.demod.set_bandwidth(h, m)
         self._demod_ok = False
         self._rds = None
         self._running = True
@@ -316,6 +318,9 @@ class SdrReader(QtCore.QThread):
             self.squelch_db = p["squelch"]
         if "demod_opts" in p:
             self.demod.set_options(**p["demod_opts"])
+        if "bw" in p:                                 # {mode: half_hz or None}
+            for m, h in p["bw"].items():
+                self.demod.set_bandwidth(h, m)
 
         if "rate" in p or "mode" in p:
             if "mode" in p:
@@ -524,7 +529,7 @@ class SdrReader(QtCore.QThread):
             self.vdl2.emit(msgs)
 
     def _channel_above_floor(self, spec, center, rate):
-        half = MODES[self.mode]["half_bw"]
+        half = self.demod.half_bw(self.mode) if self.mode in BW_LIMITS else MODES[self.mode]["half_bw"]
         binw = rate / FFT_SIZE
         c = int(round((self.target_hz - center) / binw + FFT_SIZE / 2))
         h = max(1, int(np.ceil(half / binw)))
@@ -1124,8 +1129,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rec_dir_btn.setToolTip("Open the recordings folder")
         self.rec_dir_btn.clicked.connect(self._open_rec_dir)
 
+        self.bw_lbl = QtWidgets.QLabel("")
+        self.bw_lbl.setToolTip("Channel bandwidth: drag the edges of the yellow region on the "
+                               "spectrum. Double-click here to reset to the mode's default.")
+        self.bw_lbl.setMinimumWidth(90)
+        self.bw_lbl.mouseDoubleClickEvent = self._bw_reset
         row2 = QtWidgets.QHBoxLayout()
-        for w in (QtWidgets.QLabel("Step"), self.step_box,
+        for w in (QtWidgets.QLabel("Step"), self.step_box, self.bw_lbl,
                   QtWidgets.QLabel("Squelch"), self.sq_slider, self.sq_val):
             row2.addWidget(w)
         row2.addWidget(self.meter, 1)
@@ -1169,8 +1179,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spec_plot.setYRange(-110, -10, padding=0)
         self.spec_plot.showGrid(x=True, y=True, alpha=0.25)
         self.spec_curve = self.spec_plot.plot(pen=pg.mkPen("#4fc3f7", width=1))
-        self.chan_region = pg.LinearRegionItem(movable=False,
+        self.chan_region = pg.LinearRegionItem(movable=True,
                                                brush=pg.mkBrush(255, 213, 79, 40))
+        self.chan_region.mouseDragEvent = lambda ev: ev.ignore()   # body stays put: edges only
+        for ln in self.chan_region.lines:
+            ln.setPen(pg.mkPen("#ffd54f", width=1))
+            ln.setHoverPen(pg.mkPen("#00D9E8", width=3))
+            ln.setCursor(QtCore.Qt.CursorShape.SizeHorCursor)
+        self.chan_region.setToolTip("Drag an edge to change the bandwidth (NFM / AM / WFM).\n"
+                                    "Double-click the BW value to reset.")
+        self.chan_region.sigRegionChanged.connect(self._bw_dragging)
+        self.chan_region.sigRegionChangeFinished.connect(self._bw_dragged)
         self.spec_plot.addItem(self.chan_region)
         self.marker = pg.InfiniteLine(angle=90, movable=True,
                                       pen=pg.mkPen("#ffd54f", width=1))
@@ -1761,7 +1780,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         # re-centre the hardware if the channel would fall off the span
         if self.center_hz is not None and self.rate_hz:
-            half = MODES[self.mode]["half_bw"]
+            half = self._half_bw()
             flat = getattr(self.sdr, "flat_frac", 0.42)    # usable part of the span (Airspy: IF filter)
             if abs(hz - self.center_hz) + half > flat * self.rate_hz:
                 self.reader.request(center=hz + self._offset_hz())
@@ -1770,10 +1789,48 @@ class MainWindow(QtWidgets.QMainWindow):
         elif self.center_hz is None:
             self.reader.request(center=hz + self._offset_hz())
 
+    def _half_bw(self):
+        if self.mode in BW_LIMITS:
+            return float((self.opts.get("bw_hz") or {}).get(self.mode, MODES[self.mode]["half_bw"]))
+        return MODES[self.mode]["half_bw"]
+
     def _update_region(self):
-        half = MODES[self.mode]["half_bw"] / 1e6
+        half = self._half_bw() / 1e6
         mhz = self.target_hz / 1e6
+        self._bw_setting = True
         self.chan_region.setRegion((mhz - half, mhz + half))
+        self._bw_setting = False
+        for ln in self.chan_region.lines:
+            ln.setMovable(self.mode in BW_LIMITS)
+        if hasattr(self, "bw_lbl"):
+            self.bw_lbl.setVisible(self.mode in BW_LIMITS)
+            self.bw_lbl.setText(f"BW {2 * self._half_bw() / 1e3:.1f} kHz")
+
+    def _bw_dragging(self):
+        """Edge dragged: keep the region symmetric around the tuned frequency."""
+        if getattr(self, "_bw_setting", False) or self.mode not in BW_LIMITS:
+            return
+        lo, hi = self.chan_region.getRegion()
+        mhz = self.target_hz / 1e6
+        half = max(abs(lo - mhz), abs(hi - mhz)) * 1e6
+        a, b = BW_LIMITS[self.mode]
+        half = min(max(half, a), b)
+        bw = dict(self.opts.get("bw_hz") or {})
+        bw[self.mode] = round(half / 100) * 100
+        self.opts["bw_hz"] = bw
+        self._update_region()
+
+    def _bw_dragged(self):
+        if getattr(self, "_bw_setting", False) or self.mode not in BW_LIMITS:
+            return
+        self.reader.request(bw={self.mode: self._half_bw()})
+
+    def _bw_reset(self, *_):
+        bw = dict(self.opts.get("bw_hz") or {})
+        bw.pop(self.mode, None)
+        self.opts["bw_hz"] = bw
+        self._update_region()
+        self.reader.request(bw={self.mode: None})
 
     def _set_mode(self, mode):
         self.mode = mode
