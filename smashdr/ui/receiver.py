@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.15.0"
+VERSION = "0.15.1"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -2265,30 +2265,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.as_free[agc] = cb
         rf.addRow("", self.as_free_box)
 
-        self.as_sv = QtWidgets.QCheckBox("SpyVerter (HF up-converter in front: 10 kHz-60 MHz)")
-        self.as_sv.setChecked(bool(o.get("airspy_spyverter", False)))
-        self.as_sv.setToolTip("Only tick this when a SpyVerter is actually connected: it shifts "
-                              "all tuning by 120 MHz. Most SpyVerters need the bias tee on.")
-        self.as_sv_ppm = QtWidgets.QDoubleSpinBox()
-        self.as_sv_ppm.setRange(-100.0, 100.0)
-        self.as_sv_ppm.setDecimals(2)
-        self.as_sv_ppm.setSingleStep(0.1)
-        self.as_sv_ppm.setValue(float(o.get("airspy_sv_ppm", 0.0)))
-        self.as_sv_ppm.setPrefix("SV PPM ")
-        sv_row = QtWidgets.QHBoxLayout()
-        sv_row.addWidget(self.as_sv)
-        sv_row.addWidget(self.as_sv_ppm)
-        sv_row.addStretch(1)
-        rf.addRow("SpyVerter", sv_row)
-
         self.as_pack = QtWidgets.QCheckBox("USB packing (12-bit, less USB bandwidth; for busy hubs)")
         self.as_pack.setChecked(bool(o.get("airspy_packing", False)))
         rf.addRow("USB", self.as_pack)
 
         for b in self.as_mode.values():
             b.toggled.connect(self._airspy_changed)
-        self.as_sv.toggled.connect(self._airspy_changed)
-        self.as_sv_ppm.valueChanged.connect(self._airspy_changed)
         self.as_pack.toggled.connect(self._airspy_changed)
         self._airspy_mode_ui()
 
@@ -2297,23 +2279,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.as_free_box.setVisible(free)
         self.gain_slider.setEnabled(not free and not self.gain_auto.isChecked())
         self.gain_auto.setEnabled(not free)
-        self.as_sv_ppm.setEnabled(self.as_sv.isChecked())
 
     def _airspy_changed(self, *_):
         mode = next(k for k, b in self.as_mode.items() if b.isChecked())
         free = {k: (w.isChecked() if isinstance(w, QtWidgets.QCheckBox) else w.value())
                 for k, w in self.as_free.items()}
-        sv_was = bool(self.opts.get("airspy_spyverter", False))
         self.opts.update(airspy_gain_mode=mode, airspy_free=free,
-                         airspy_spyverter=self.as_sv.isChecked(),
-                         airspy_sv_ppm=self.as_sv_ppm.value(),
                          airspy_packing=self.as_pack.isChecked())
         self._airspy_mode_ui()
         self.reader.request(airspy=airspy_opts(self.opts))
-        if self.as_sv.isChecked() != sv_was:         # HF <-> VHF/UHF: new tuning range
-            self.freq_range = (10e3, 60e6) if self.as_sv.isChecked() else (24e6, 1800e6)
-            self.vfo.set_range(*self.freq_range)
-            self._tune(7.2e6 if self.as_sv.isChecked() else 145.0e6)
 
     def _update_gain_label(self):
         unit = getattr(self.sdr, "gain_unit", "dB")
@@ -2793,8 +2767,6 @@ def airspy_opts(opts):
     """Saved SDR#-style Airspy settings -> Airspy.configure() kwargs."""
     return {"gain_mode": opts.get("airspy_gain_mode", "linear"),
             "free": opts.get("airspy_free") or None,
-            "spyverter": bool(opts.get("airspy_spyverter", False)),
-            "spyverter_ppm": float(opts.get("airspy_sv_ppm", 0.0)),
             "packing": bool(opts.get("airspy_packing", False))}
 
 
@@ -2820,8 +2792,6 @@ def open_sdr(opts):
         opts["gain"] = opts.get("airspy_gain", 10)
         sdr.sample_rate = 9.6e6 if float(opts.get("airspy_rate_msps", 2.4)) > 5 else 2.4e6
         sdr.configure(**airspy_opts(opts))
-        lo, hi = sdr.freq_range_hz                    # SpyVerter on/off changes the range
-        opts["freq_mhz"] = min(max(float(opts["freq_mhz"]), lo / 1e6 + 0.2), hi / 1e6 - 0.2)
         sdr.center_freq = float(opts["freq_mhz"]) * 1e6 + min(300e3, sdr.sample_rate * 0.1)
         sdr.gain = "auto" if opts["gain"] == "auto" else float(opts["gain"])
         if opts.get("bias_tee"):

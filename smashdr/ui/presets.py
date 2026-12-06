@@ -152,7 +152,7 @@ def _freq_mhz(cell: str):
         f = float(cell.strip().replace(",", "."))
     except ValueError:
         return None
-    return f if 0.01 <= f <= 1800.0 else None
+    return f if 24.0 <= f <= 1800.0 else None
 
 
 def _default_step(freq_hz: int, mode: str) -> int:
@@ -401,7 +401,7 @@ class PresetDialog(QtWidgets.QDialog):
         self.setWindowTitle(title)
         self.name = QtWidgets.QLineEdit(preset.get("name", ""))
         self.freq = QtWidgets.QDoubleSpinBox()
-        self.freq.setRange(0.01, 1800.0)      # SpyVerter HF .. Airspy top
+        self.freq.setRange(24.0, 1800.0)      # Airspy top; RTL-SDR V4 stops at 1766
         self.freq.setDecimals(5)
         self.freq.setSuffix(" MHz")
         self.freq.setValue(preset.get("freq_hz", 100_000_000) / 1e6)
