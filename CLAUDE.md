@@ -224,6 +224,12 @@ Imports are absolute (`from smashdr.core.dsp import ...`).
   clash warning; then Scanner settings. (opts sdr / airspy_serial / airspy_rate_msps). Untested on
   the real device. DLL from `.github/workflows/build-libairspy.yml` (MSYS2 gcc, release
   'libairspy-win64': airspy.dll + libusb-1.0.dll + libwinpthread-1.dll).
+  SDR#-style Airspy panel (Settings, only when the Airspy is the scanner; Airspy.configure()):
+  gain mode Sensitive / Linear / Free (LNA 0-14, mixer 0-15, VGA 0-15, LNA/mixer AGC), SpyVerter
+  (tunes +120 MHz*(1+SV ppm), range 10 kHz-60 MHz, switches at runtime), USB packing. Opts
+  airspy_gain_mode / airspy_free / airspy_spyverter / airspy_sv_ppm / airspy_packing; own gain
+  airspy_gain (the RTL's dB value must not leak in). flat_frac 0.30 at 2.4 MS/s (IF filter slopes).
+  On Stefaan's unit: SDR# had SpyVerter ticked without one = deaf on VHF; 100 kHz spur comb seen.
 - RDS / RBDS: `decoders/rds.py` RdsRx on Demod.mpx (WFM discriminator at 240 kHz, set every block):
   57 kHz mix, /10, 2.6 kHz LP, linear resample to 19 kHz (16 samples/bit), BPSK phase from the squared
   signal (continuous mod pi), biphase matched filter, differential decode, 26-bit blocks (CRC 0x5B9,

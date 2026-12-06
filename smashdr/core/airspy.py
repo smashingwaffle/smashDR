@@ -98,6 +98,10 @@ def _bind(lib):
         "airspy_set_sample_type": ([P, ctypes.c_int], ctypes.c_int),
         "airspy_set_freq": ([P, u32], ctypes.c_int),
         "airspy_set_linearity_gain": ([P, u8], ctypes.c_int),
+        "airspy_set_sensitivity_gain": ([P, u8], ctypes.c_int),
+        "airspy_set_lna_gain": ([P, u8], ctypes.c_int),
+        "airspy_set_mixer_gain": ([P, u8], ctypes.c_int),
+        "airspy_set_packing": ([P, u8], ctypes.c_int),
         "airspy_set_lna_agc": ([P, u8], ctypes.c_int),
         "airspy_set_mixer_agc": ([P, u8], ctypes.c_int),
         "airspy_set_vga_gain": ([P, u8], ctypes.c_int),
@@ -161,7 +165,7 @@ class Airspy:
     """pyrtlsdr-like wrapper. Exposed rates: 2.4 MS/s (from 2.5) and 9.6 MS/s (from 10)."""
 
     kind = "airspy"
-    freq_range_hz = (24e6, 1800e6)      # R2 / Mini (R820T2): 24-1800 MHz; HF only via a SpyVerter
+    SPYVERTER_LO = 120e6                # SpyVerter: HF up-converted by 120 MHz (not inverted)
     gain_unit = "step"
     valid_gains_db = GAIN_STEPS
 
@@ -177,6 +181,11 @@ class Airspy:
         self._native = 2_500_000
         self._freq = 100e6
         self._gain = "auto"
+        # SDR#-style settings (configure()): gain mode linear / sensitive / free
+        self.gain_mode = "linear"
+        self.free = {"lna": 10, "mixer": 10, "vga": 8, "lna_agc": False, "mixer_agc": False}
+        self.spyverter = False
+        self.spyverter_ppm = 0.0
         self._cb_ref = None
         self._user_cb = None
         self._rs = None
@@ -225,9 +234,41 @@ class Airspy:
     @center_freq.setter
     def center_freq(self, hz):
         hz = float(hz)
-        if self.lib.airspy_set_freq(self.dev, int(round(hz))) != 0:
-            raise AirspyError(f"Airspy can't tune {hz / 1e6:.3f} MHz (24-1800 MHz)")
+        hw = hz + self.SPYVERTER_LO * (1 + self.spyverter_ppm * 1e-6) if self.spyverter else hz
+        if self.lib.airspy_set_freq(self.dev, int(round(hw))) != 0:
+            raise AirspyError(f"Airspy can't tune {hw / 1e6:.3f} MHz (24-1800 MHz)")
         self._freq = hz
+
+    @property
+    def freq_range_hz(self):
+        """R2 / Mini: 24-1800 MHz; with a SpyVerter in front: 10 kHz-60 MHz (HF)."""
+        return (10e3, 60e6) if self.spyverter else (24e6, 1800e6)
+
+    def configure(self, gain_mode=None, free=None, spyverter=None, spyverter_ppm=None,
+                  packing=None):
+        """The SDR# Airspy panel: gain mode (linear / sensitive / free with LNA, mixer, VGA and
+        their AGCs), SpyVerter (+ its ppm), USB packing. Re-applies gain and frequency."""
+        if gain_mode in ("linear", "sensitive", "free"):
+            self.gain_mode = gain_mode
+        if free:
+            self.free.update(free)
+        if spyverter is not None:
+            self.spyverter = bool(spyverter)
+        if spyverter_ppm is not None:
+            self.spyverter_ppm = float(spyverter_ppm)
+        if packing is not None and bool(packing) != getattr(self, "_packing", False):
+            self._packing = bool(packing)
+            streaming = self._cb_ref is not None and self.lib.airspy_is_streaming(self.dev)
+            if streaming:                      # packing can only change while stopped
+                self.lib.airspy_stop_rx(self.dev)
+            self.lib.airspy_set_packing(self.dev, 1 if packing else 0)
+            if streaming:
+                self.lib.airspy_start_rx(self.dev, self._cb_ref, None)
+        self.gain = self._gain
+        try:
+            self.center_freq = self._freq
+        except AirspyError:
+            pass                               # out of range after a SpyVerter switch: next tune fixes it
 
     @property
     def gain(self):
@@ -235,6 +276,17 @@ class Airspy:
 
     @gain.setter
     def gain(self, g):
+        if self.gain_mode == "free":
+            f = self.free
+            self.lib.airspy_set_lna_agc(self.dev, 1 if f["lna_agc"] else 0)
+            self.lib.airspy_set_mixer_agc(self.dev, 1 if f["mixer_agc"] else 0)
+            if not f["lna_agc"]:
+                self.lib.airspy_set_lna_gain(self.dev, int(max(0, min(14, f["lna"]))))
+            if not f["mixer_agc"]:
+                self.lib.airspy_set_mixer_gain(self.dev, int(max(0, min(15, f["mixer"]))))
+            self.lib.airspy_set_vga_gain(self.dev, int(max(0, min(15, f["vga"]))))
+            self._gain = g if g is not None else self._gain
+            return
         if g == "auto" or g is None:
             self.lib.airspy_set_lna_agc(self.dev, 1)
             self.lib.airspy_set_mixer_agc(self.dev, 1)
@@ -244,7 +296,10 @@ class Airspy:
             v = int(max(0, min(21, round(float(g)))))
             self.lib.airspy_set_lna_agc(self.dev, 0)
             self.lib.airspy_set_mixer_agc(self.dev, 0)
-            self.lib.airspy_set_linearity_gain(self.dev, v)
+            if self.gain_mode == "sensitive":
+                self.lib.airspy_set_sensitivity_gain(self.dev, v)
+            else:
+                self.lib.airspy_set_linearity_gain(self.dev, v)
             self._gain = float(v)
 
     @property

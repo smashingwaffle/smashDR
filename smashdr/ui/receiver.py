@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.14.2"
+VERSION = "0.15.0"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -276,9 +276,15 @@ class SdrReader(QtCore.QThread):
         if not p:
             return
 
-        retune = any(k in p for k in ("center", "rate", "gain", "ppm"))
+        retune = any(k in p for k in ("center", "rate", "gain", "ppm", "airspy"))
         if self._rec and ("rec_stop" in p or retune):
             self._close_recording()
+
+        if "airspy" in p:
+            try:
+                self.sdr.configure(**p["airspy"])
+            except Exception as e:
+                self.status.emit(f"Airspy setting failed: {e}")
 
         try:
             if "rate" in p:
@@ -1400,6 +1406,8 @@ class MainWindow(QtWidgets.QMainWindow):
         rf.addRow(QtWidgets.QLabel("<b>Scanner settings</b>"))
         rf.addRow("Sample rate", self.rate_box)
         rf.addRow("Gain", gain_row)
+        if getattr(self.sdr, "kind", "") == "airspy":
+            self._airspy_rows(rf)
         rf.addRow("PPM correction", self.ppm_spin)
         rf.addRow("Bias tee", self.bias_chk)
         rf.addRow("Band plan", self.auto_band_chk)
@@ -2208,6 +2216,105 @@ class MainWindow(QtWidgets.QMainWindow):
                             center=self.target_hz + self._offset_hz())
         self.rec_btn.setChecked(False)
 
+    # ---- Airspy: what SDR#'s Airspy panel offers ----
+    def _airspy_rows(self, rf):
+        o = self.opts
+        mode_row = QtWidgets.QHBoxLayout()
+        self.as_mode = {}
+        grp = QtWidgets.QButtonGroup(self)
+        tips = {"sensitive": "Sensitivity gain: most gain early in the chain (weak signals)",
+                "linear": "Linearity gain: handles strong signals nearby (less overload)",
+                "free": "Set LNA, mixer and VGA yourself"}
+        for key, label in (("sensitive", "Sensitive"), ("linear", "Linear"), ("free", "Free")):
+            b = QtWidgets.QRadioButton(label)
+            b.setToolTip(tips[key])
+            grp.addButton(b)
+            mode_row.addWidget(b)
+            self.as_mode[key] = b
+        mode_row.addStretch(1)
+        self.as_mode.get(o.get("airspy_gain_mode", "linear"), self.as_mode["linear"]).setChecked(True)
+        rf.addRow("Gain mode", mode_row)
+
+        free = dict(self.sdr.free)
+        free.update(o.get("airspy_free") or {})
+        self.as_free = {}
+        self.as_free_box = QtWidgets.QWidget()
+        fl = QtWidgets.QGridLayout(self.as_free_box)
+        fl.setContentsMargins(0, 0, 0, 0)
+        for r, (key, label, top, agc) in enumerate((("lna", "LNA", 14, "lna_agc"),
+                                                     ("mixer", "Mixer", 15, "mixer_agc"),
+                                                     ("vga", "VGA", 15, None))):
+            sl = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+            sl.setRange(0, top)
+            sl.setValue(int(free[key]))
+            val = QtWidgets.QLabel(str(int(free[key])))
+            val.setMinimumWidth(24)
+            sl.valueChanged.connect(lambda v, lb=val: lb.setText(str(v)))
+            sl.valueChanged.connect(self._airspy_changed)
+            fl.addWidget(QtWidgets.QLabel(label), r, 0)
+            fl.addWidget(sl, r, 1)
+            fl.addWidget(val, r, 2)
+            self.as_free[key] = sl
+            if agc:
+                cb = QtWidgets.QCheckBox("AGC")
+                cb.setChecked(bool(free[agc]))
+                cb.toggled.connect(lambda on, s_=sl: s_.setEnabled(not on))
+                cb.toggled.connect(self._airspy_changed)
+                sl.setEnabled(not cb.isChecked())
+                fl.addWidget(cb, r, 3)
+                self.as_free[agc] = cb
+        rf.addRow("", self.as_free_box)
+
+        self.as_sv = QtWidgets.QCheckBox("SpyVerter (HF up-converter in front: 10 kHz-60 MHz)")
+        self.as_sv.setChecked(bool(o.get("airspy_spyverter", False)))
+        self.as_sv.setToolTip("Only tick this when a SpyVerter is actually connected: it shifts "
+                              "all tuning by 120 MHz. Most SpyVerters need the bias tee on.")
+        self.as_sv_ppm = QtWidgets.QDoubleSpinBox()
+        self.as_sv_ppm.setRange(-100.0, 100.0)
+        self.as_sv_ppm.setDecimals(2)
+        self.as_sv_ppm.setSingleStep(0.1)
+        self.as_sv_ppm.setValue(float(o.get("airspy_sv_ppm", 0.0)))
+        self.as_sv_ppm.setPrefix("SV PPM ")
+        sv_row = QtWidgets.QHBoxLayout()
+        sv_row.addWidget(self.as_sv)
+        sv_row.addWidget(self.as_sv_ppm)
+        sv_row.addStretch(1)
+        rf.addRow("SpyVerter", sv_row)
+
+        self.as_pack = QtWidgets.QCheckBox("USB packing (12-bit, less USB bandwidth; for busy hubs)")
+        self.as_pack.setChecked(bool(o.get("airspy_packing", False)))
+        rf.addRow("USB", self.as_pack)
+
+        for b in self.as_mode.values():
+            b.toggled.connect(self._airspy_changed)
+        self.as_sv.toggled.connect(self._airspy_changed)
+        self.as_sv_ppm.valueChanged.connect(self._airspy_changed)
+        self.as_pack.toggled.connect(self._airspy_changed)
+        self._airspy_mode_ui()
+
+    def _airspy_mode_ui(self):
+        free = self.as_mode["free"].isChecked()
+        self.as_free_box.setVisible(free)
+        self.gain_slider.setEnabled(not free and not self.gain_auto.isChecked())
+        self.gain_auto.setEnabled(not free)
+        self.as_sv_ppm.setEnabled(self.as_sv.isChecked())
+
+    def _airspy_changed(self, *_):
+        mode = next(k for k, b in self.as_mode.items() if b.isChecked())
+        free = {k: (w.isChecked() if isinstance(w, QtWidgets.QCheckBox) else w.value())
+                for k, w in self.as_free.items()}
+        sv_was = bool(self.opts.get("airspy_spyverter", False))
+        self.opts.update(airspy_gain_mode=mode, airspy_free=free,
+                         airspy_spyverter=self.as_sv.isChecked(),
+                         airspy_sv_ppm=self.as_sv_ppm.value(),
+                         airspy_packing=self.as_pack.isChecked())
+        self._airspy_mode_ui()
+        self.reader.request(airspy=airspy_opts(self.opts))
+        if self.as_sv.isChecked() != sv_was:         # HF <-> VHF/UHF: new tuning range
+            self.freq_range = (10e3, 60e6) if self.as_sv.isChecked() else (24e6, 1800e6)
+            self.vfo.set_range(*self.freq_range)
+            self._tune(7.2e6 if self.as_sv.isChecked() else 145.0e6)
+
     def _update_gain_label(self):
         unit = getattr(self.sdr, "gain_unit", "dB")
         v = self._gains[self.gain_slider.value()]
@@ -2682,6 +2789,15 @@ def resolve_options(args) -> dict:
     return opts
 
 
+def airspy_opts(opts):
+    """Saved SDR#-style Airspy settings -> Airspy.configure() kwargs."""
+    return {"gain_mode": opts.get("airspy_gain_mode", "linear"),
+            "free": opts.get("airspy_free") or None,
+            "spyverter": bool(opts.get("airspy_spyverter", False)),
+            "spyverter_ppm": float(opts.get("airspy_sv_ppm", 0.0)),
+            "packing": bool(opts.get("airspy_packing", False))}
+
+
 def open_sdr(opts):
     if opts.get("sdr") == "airspy":
         from smashdr.core import airspy
@@ -2703,6 +2819,9 @@ def open_sdr(opts):
         opts["_rtl_gain"] = opts.get("gain", "auto")
         opts["gain"] = opts.get("airspy_gain", 10)
         sdr.sample_rate = 9.6e6 if float(opts.get("airspy_rate_msps", 2.4)) > 5 else 2.4e6
+        sdr.configure(**airspy_opts(opts))
+        lo, hi = sdr.freq_range_hz                    # SpyVerter on/off changes the range
+        opts["freq_mhz"] = min(max(float(opts["freq_mhz"]), lo / 1e6 + 0.2), hi / 1e6 - 0.2)
         sdr.center_freq = float(opts["freq_mhz"]) * 1e6 + min(300e3, sdr.sample_rate * 0.1)
         sdr.gain = "auto" if opts["gain"] == "auto" else float(opts["gain"])
         if opts.get("bias_tee"):
