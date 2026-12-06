@@ -195,6 +195,12 @@ class Airspy:
     def sample_rate(self):
         return self._rate
 
+    @property
+    def flat_frac(self):
+        """Half-width of the flat part of the span, as a fraction of the rate. At 2.5 MS/s the
+        R820T IF filter rolls off ~0.75 MHz from the centre (the slopes on the spectrum)."""
+        return 0.30 if self._rate < 5e6 else 0.42
+
     @sample_rate.setter
     def sample_rate(self, rate):
         rate = 9.6e6 if float(rate) > 5e6 else 2.4e6

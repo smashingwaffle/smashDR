@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.14.1"
+VERSION = "0.14.2"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -1754,7 +1754,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # re-centre the hardware if the channel would fall off the span
         if self.center_hz is not None and self.rate_hz:
             half = MODES[self.mode]["half_bw"]
-            if abs(hz - self.center_hz) + half > 0.42 * self.rate_hz:
+            flat = getattr(self.sdr, "flat_frac", 0.42)    # usable part of the span (Airspy: IF filter)
+            if abs(hz - self.center_hz) + half > flat * self.rate_hz:
                 self.reader.request(center=hz + self._offset_hz())
                 self._click_block_until = time.time() + 0.6
                 self.rec_btn.setChecked(False)
