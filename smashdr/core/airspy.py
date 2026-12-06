@@ -351,8 +351,9 @@ class Airspy:
             if now - t0 >= 10:                 # health line every 10 s
                 rate = self._n_in / (now - t0)
                 note = "" if self.dropped == last_drop else f", DROPPED {self.dropped - last_drop:,}"
-                print(f"[airspy] {rate / 1e6:.3f} MS/s from the radio (expect "
-                      f"{self._native / 1e6:.3f}){note}")
+                if note or abs(rate / self._native - 1) > 0.01:     # only when something's off
+                        print(f"[airspy] {rate / 1e6:.3f} MS/s from the radio (expect "
+                          f"{self._native / 1e6:.3f}){note}")
                 t0, self._n_in, last_drop = now, 0, self.dropped
 
     def cancel_read_async(self):
