@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -1812,7 +1812,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         lo, hi = self.chan_region.getRegion()
         mhz = self.target_hz / 1e6
-        half = max(abs(lo - mhz), abs(hi - mhz)) * 1e6
+        old = self._half_bw() / 1e6
+        # the edge that moved decides (the other one still sits at the old width)
+        moved_lo = abs(lo - (mhz - old)) > abs(hi - (mhz + old))
+        half = abs((lo if moved_lo else hi) - mhz) * 1e6
         a, b = BW_LIMITS[self.mode]
         half = min(max(half, a), b)
         bw = dict(self.opts.get("bw_hz") or {})
