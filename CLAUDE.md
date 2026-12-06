@@ -224,6 +224,13 @@ Imports are absolute (`from smashdr.core.dsp import ...`).
   clash warning; then Scanner settings. (opts sdr / airspy_serial / airspy_rate_msps). Untested on
   the real device. DLL from `.github/workflows/build-libairspy.yml` (MSYS2 gcc, release
   'libairspy-win64': airspy.dll + libusb-1.0.dll + libwinpthread-1.dll).
+- RDS / RBDS: `decoders/rds.py` RdsRx on Demod.mpx (WFM discriminator at 240 kHz, set every block):
+  57 kHz mix, /10, 2.6 kHz LP, linear resample to 19 kHz (16 samples/bit), BPSK phase from the squared
+  signal (continuous mod pi), biphase matched filter, differential decode, 26-bit blocks (CRC 0x5B9,
+  offsets A/B/C/C'/D, no error correction), groups 0 (PS), 2 (RadioText), 3A (RT+ AID 4BD7) and RT+
+  (title = type 1, artist = type 4). PI -> K/W call sign (RBDS), RBDS PTY names. SdrReader runs it in
+  WFM -> `rds` signal -> MainWindow.on_rds -> rds_lbl under the VFO. Test: `python -m tests.test_rds`
+  (synthetic MPX and full FM IQ). Untested on air. HD Radio (NRSC-5) song info is not decoded.
 - `core/notify.py` phone alerts via ntfy.sh (free app, private topic in Settings >
   Phone alerts): aircraft emergencies + P25/DMR emergency flag. Background thread.
 - Don't change `.vscode/launch.json` casually: Stefaan may have local edits,

@@ -181,6 +181,7 @@ class Demod:
     LIMIT_KNEE = 0.7
 
     def __init__(self):
+        self.mpx = None
         self.mode = "NFM"
         self.nfm_deemph_us = 750
         self.wfm_deemph_us = 75
@@ -263,6 +264,7 @@ class Demod:
     # ---- processing ----
     def process(self, iq: np.ndarray, open_: bool = True) -> np.ndarray:
         y = self.chan.process(iq)
+        self.mpx = None
         if len(y) == 0:
             return np.zeros(0, dtype=np.int16)
 
@@ -271,7 +273,10 @@ class Demod:
                 self.last = y[0]
             z = np.concatenate([[self.last], y])
             self.last = y[-1]
-            a = np.angle(z[1:] * np.conj(z[:-1])).astype(np.float32) * np.float32(self.scale)
+            a = np.angle(z[1:] * np.conj(z[:-1])).astype(np.float32)
+            if self.mode == "WFM":
+                self.mpx = a                          # 240 kHz baseband for RDS (decoders/rds.py)
+            a = a * np.float32(self.scale)
             a = self.audio_fir(a)
             if self.deemph is not None:
                 a = self.deemph(a)

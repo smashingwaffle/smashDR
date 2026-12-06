@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.13.5"
+VERSION = "0.14.0"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -139,6 +139,7 @@ from smashdr.decoders import p25 as p25mod  # noqa: E402
 from smashdr.decoders import ais as ais_dec  # noqa: E402
 from smashdr.decoders import aprs as aprs_dec  # noqa: E402
 from smashdr.decoders import vdl2 as vdl2_dec  # noqa: E402
+from smashdr.decoders import rds as rds_dec  # noqa: E402
 
 try:
     from smashdr.ui import audio  # noqa: E402
@@ -214,6 +215,7 @@ class SdrReader(QtCore.QThread):
     ais = QtCore.pyqtSignal(object)           # list of decoded AIS messages
     aprs = QtCore.pyqtSignal(object)          # list of decoded APRS packets (145.825 / 144.390)
     vdl2 = QtCore.pyqtSignal(object)          # list of decoded VDL2 / ACARS frames (136 MHz)
+    rds = QtCore.pyqtSignal(object)           # FM broadcast RDS info dict ({} = cleared)
 
     def __init__(self, sdr: RtlSdr, opts: dict):
         super().__init__()
@@ -229,6 +231,7 @@ class SdrReader(QtCore.QThread):
                                wfm_deemph_us=opts["wfm_deemph_us"],
                                ctcss_filter=opts["ctcss_filter"])
         self._demod_ok = False
+        self._rds = None
         self._running = True
         self._lock = threading.Lock()
         self._pending = {}
@@ -300,6 +303,9 @@ class SdrReader(QtCore.QThread):
 
         if "target" in p:
             self.target_hz = p["target"]
+        if ("target" in p or "mode" in p or "rate" in p) and self._rds is not None:
+            self._rds = None                          # another station: start RDS over
+            self.rds.emit({})
         if "squelch" in p:
             self.squelch_db = p["squelch"]
         if "demod_opts" in p:
@@ -574,6 +580,16 @@ class SdrReader(QtCore.QThread):
             elif self._demod_ok:
                 pcm = self.demod.process(iq, sq_open)
                 self.audio.emit(pcm.tobytes())
+                if self.mode == "WFM":
+                    if self._rds is None:
+                        self._rds = rds_dec.RdsRx()
+                    try:
+                        info = self._rds.process(self.demod.mpx)
+                    except Exception as e:            # never let RDS take the receiver down
+                        print("[!] RDS:", e)
+                        info, self._rds = None, None
+                    if info:
+                        self.rds.emit(info)
                 self._track_analog(pcm, sq_open)
 
             self._run_ais(iq, center, rate)
@@ -997,6 +1013,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.reader.aprs.connect(self.sat_tab.on_aprs)
         self.reader.aprs.connect(self.aprs_tab.on_aprs)
         self.reader.vdl2.connect(self.aircraft_tab.on_vdl2)
+        self.reader.rds.connect(self.on_rds)
 
         self.presets_win = None
         self._apply_mode_ui()
@@ -1273,6 +1290,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cc_lbl.setWordWrap(True)
         self.cc_lbl.hide()
         lay.addWidget(self.cc_lbl)
+        self.rds_lbl = QtWidgets.QLabel("")        # FM broadcast: station / song (RDS)
+        self.rds_lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.rds_lbl.setFont(f2)
+        self.rds_lbl.setMinimumHeight(28)
+        self.rds_lbl.setWordWrap(True)
+        self.rds_lbl.setVisible(self.mode == "WFM")
+        lay.addWidget(self.rds_lbl)
         lay.addWidget(hsplit, 1)
         lay.addWidget(self.info)
         lay.addWidget(self.status_lbl)
@@ -1744,6 +1768,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self._apply_mode_ui()
         self.reader.request(mode=mode)
 
+    def on_rds(self, info):
+        """FM broadcast: what a car radio shows (RDS): call sign, station name, genre, song."""
+        import html
+        if not info or not (info.get("ps") or info.get("rt") or info.get("call")):
+            self.rds_lbl.setText("<span style='color:gray'>RDS: listening… (station name and "
+                                 "song show here if the station sends them)</span>")
+            return
+        e = html.escape
+        top = [f"<b>{e(info['call'])}</b>" if info.get("call") else "",
+               f"<b style='color:#00D9E8'>{e(info['ps'])}</b>" if info.get("ps") else "",
+               f"<span style='color:#A3B3C6'>{e(info['pty'])}</span>" if info.get("pty") else ""]
+        line = " · ".join(x for x in top if x)
+        if info.get("title") and info.get("artist"):
+            song = f"♪ <b>{e(info['title'])}</b> — {e(info['artist'])}"
+        elif info.get("rt"):
+            song = f"♪ {e(info['rt'])}"
+        else:
+            song = ""
+        self.rds_lbl.setText(line + ("&nbsp;&nbsp;&nbsp;" + song if song else ""))
+
     def _apply_mode_ui(self):
         btn = self.mode_btns.get(self.mode)
         if btn:
@@ -1753,6 +1797,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "cc_lbl") and self.mode not in DIGITAL_MODES:
             self.cc_lbl.hide()
             self._grant_markers([])
+        if hasattr(self, "rds_lbl"):
+            self.rds_lbl.setVisible(self.mode == "WFM")
+            if self.mode == "WFM" and not self.rds_lbl.text():
+                self.on_rds({})
         if hasattr(self, "p25_lbl"):
             self.p25_lbl.setVisible(self.mode in DIGITAL_MODES)
             if self.mode in DIGITAL_MODES and not self.p25_lbl.text():
