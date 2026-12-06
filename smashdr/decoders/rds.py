@@ -101,7 +101,11 @@ class RdsRx:
         self.pi = None
         self.pty = None
         self.ps = [None] * 8
+        self.ps_mask = 0
         self.ps_shown = ""
+        self.ps_changes = []                         # group numbers when PS text changed
+        self.ps_words = []                           # recent PS chunks (stations that scroll PS)
+        self.ngroup = 0
         self.rt = [None] * 64
         self.rt_ab = None
         self.rt_shown = ""
@@ -244,11 +248,22 @@ class RdsRx:
         self.pty = (b >> 5) & 31
         c = bl.get("C", (None, None))[0]
         d = bl.get("D", (None, None))[0]
+        self.ngroup += 1
         if gt == 0 and d is not None:
             seg = b & 3
+            if seg == 0:
+                self.ps_mask = 0
             self.ps[seg * 2], self.ps[seg * 2 + 1] = d >> 8, d & 0xFF
-            if all(x is not None for x in self.ps):
-                self.ps_shown = "".join(_ch(x) for x in self.ps).strip()
+            self.ps_mask |= 1 << seg
+            if self.ps_mask == 15:                   # all 4 segments of one PS, in order
+                self.ps_mask = 0
+                txt = "".join(_ch(x) for x in self.ps).strip()
+                if txt and txt != self.ps_shown:
+                    self.ps_shown = txt
+                    self.ps_changes = [g for g in self.ps_changes if self.ngroup - g < 700]
+                    self.ps_changes.append(self.ngroup)
+                    if not self.ps_words or self.ps_words[-1] != txt:
+                        self.ps_words = (self.ps_words + [txt])[-12:]
         elif gt == 2:
             ab = (b >> 4) & 1
             if self.rt_ab is not None and ab != self.rt_ab:
@@ -287,8 +302,13 @@ class RdsRx:
         return raw.strip() or None
 
     def _report(self):
+        # US stations often scroll words through the 8-char PS ("Your" "favorite" "hits"...):
+        # >= 3 changes in the last ~60 s (700 groups) -> treat PS as a ticker, not a name
+        scroll = len([g for g in self.ps_changes if self.ngroup - g < 700]) >= 3
         info = {"pi": self.pi, "call": pi_to_call(self.pi) if self.pi is not None else None,
-                "ps": self.ps_shown, "rt": self.rt_shown,
+                "ps": "" if scroll else self.ps_shown,
+                "ps_scroll": " ".join(self.ps_words[-8:]) if scroll else "",
+                "rt": self.rt_shown,
                 "pty": PTY_RBDS[self.pty] if self.pty is not None else "",
                 "title": self._tag(1), "artist": self._tag(4)}
         key = tuple(info.values())

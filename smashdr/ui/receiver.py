@@ -40,7 +40,7 @@ from smashdr.core.eq import Equalizer  # noqa: E402
 from smashdr.paths import DATA, RECORDINGS, ROOT, USER  # noqa: E402
 
 HERE = ROOT
-VERSION = "0.14.0"
+VERSION = "0.14.1"
 
 READ_BYTES = 524288          # 262144 IQ samples per block (~110 ms at 2.4 MS/s)
 WF_ROWS = 300
@@ -1062,7 +1062,17 @@ class MainWindow(QtWidgets.QMainWindow):
         row1.addWidget(mhz)
         row1.addSpacing(16)
         row1.addWidget(self.band_lbl)
-        row1.addStretch(1)
+        row1.addSpacing(24)
+        self.rds_lbl = QtWidgets.QLabel("")        # FM broadcast: station / song (RDS)
+        self.rds_lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        fr = self.rds_lbl.font()
+        fr.setPointSize(fr.pointSize() + 3)
+        self.rds_lbl.setFont(fr)
+        self.rds_lbl.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                                   QtWidgets.QSizePolicy.Policy.Preferred)
+        self.rds_lbl.setVisible(self.mode == "WFM")
+        row1.addWidget(self.rds_lbl, 1)
+        row1.addStretch(0)
         row1.addLayout(mode_row)
         row1.addSpacing(12)
         row1.addWidget(self.presets_btn)
@@ -1290,13 +1300,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cc_lbl.setWordWrap(True)
         self.cc_lbl.hide()
         lay.addWidget(self.cc_lbl)
-        self.rds_lbl = QtWidgets.QLabel("")        # FM broadcast: station / song (RDS)
-        self.rds_lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
-        self.rds_lbl.setFont(f2)
-        self.rds_lbl.setMinimumHeight(28)
-        self.rds_lbl.setWordWrap(True)
-        self.rds_lbl.setVisible(self.mode == "WFM")
-        lay.addWidget(self.rds_lbl)
         lay.addWidget(hsplit, 1)
         lay.addWidget(self.info)
         lay.addWidget(self.status_lbl)
@@ -1772,8 +1775,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """FM broadcast: what a car radio shows (RDS): call sign, station name, genre, song."""
         import html
         if not info or not (info.get("ps") or info.get("rt") or info.get("call")):
-            self.rds_lbl.setText("<span style='color:gray'>RDS: listening… (station name and "
-                                 "song show here if the station sends them)</span>")
+            self.rds_lbl.setText("<span style='color:gray'>RDS: listening…</span>")
             return
         e = html.escape
         top = [f"<b>{e(info['call'])}</b>" if info.get("call") else "",
@@ -1784,6 +1786,8 @@ class MainWindow(QtWidgets.QMainWindow):
             song = f"♪ <b>{e(info['title'])}</b> — {e(info['artist'])}"
         elif info.get("rt"):
             song = f"♪ {e(info['rt'])}"
+        elif info.get("ps_scroll"):
+            song = f"<span style='color:#00D9E8'>{e(info['ps_scroll'])}</span>"
         else:
             song = ""
         self.rds_lbl.setText(line + ("&nbsp;&nbsp;&nbsp;" + song if song else ""))
